@@ -1,0 +1,163 @@
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime
+import logging
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api import (
+    alerts,
+    approvals,
+    auth,
+    backups,
+    bulk,
+    cli,
+    compliance,
+    dashboard,
+    devices,
+    finder,
+    logs,
+    policy,
+    ports,
+    routing,
+    settings as settings_api,
+    topology,
+    users,
+    vlans,
+)
+from app.models import approval as _approval_model  # noqa: F401
+from app.config import get_settings
+from app.database import Base, SessionLocal, engine
+from app.services.alert_service import collect_health_and_evaluate
+from app.services.backup_service import backup_all_online_devices
+from app.services.seed import seed_initial_data
+from app.services.settings_service import get_backup_settings
+
+logger = logging.getLogger("cisco_web_manager.scheduler")
+
+
+async def _scheduled_backup_loop() -> None:
+    """Lightweight daily backup scheduler checking configured HH:MM time."""
+    last_run_date: str | None = None
+    while True:
+        try:
+            await asyncio.sleep(45)
+            now = datetime.now()
+            today = now.strftime("%Y-%m-%d")
+            hhmm = now.strftime("%H:%M")
+            if last_run_date == today:
+                continue
+
+            db = SessionLocal()
+            try:
+                cfg = get_backup_settings(db)
+                if cfg.scheduled_enabled and cfg.schedule_time == hhmm:
+                    last_run_date = today
+                    stats = backup_all_online_devices(db, created_by="scheduler", trigger_type="scheduled")
+                    logger.info("Scheduled config backup completed: %s", stats)
+            finally:
+                db.close()
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.debug("Backup scheduler tick warning: %s", exc)
+
+
+async def _periodic_health_poller() -> None:
+    """Keep health metrics cache warm every 2 minutes in background so Dashboard loads instantly."""
+    while True:
+        try:
+            def _tick():
+                db = SessionLocal()
+                try:
+                    collect_health_and_evaluate(db, create_alerts=True)
+                finally:
+                    db.close()
+
+            await asyncio.to_thread(_tick)
+            await asyncio.sleep(120)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.debug("Health poller tick warning: %s", exc)
+            await asyncio.sleep(30)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        seed_initial_data(db)
+    finally:
+        db.close()
+
+    scheduler_task = asyncio.create_task(_scheduled_backup_loop())
+    health_task = asyncio.create_task(_periodic_health_poller())
+    try:
+        yield
+    finally:
+        scheduler_task.cancel()
+        health_task.cancel()
+        for t in (scheduler_task, health_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+
+
+def create_app() -> FastAPI:
+    cfg = get_settings()
+    is_prod = cfg.ENVIRONMENT.lower() == "production"
+    app = FastAPI(
+        title=cfg.APP_NAME,
+        description="Kurumsal Cisco Ağ Yönetim ve Otomasyon Platformu API",
+        version="2.0.0",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health", tags=["Health"])
+    def health():
+        return {
+            "status": "ok",
+            "app": cfg.APP_NAME,
+            "environment": cfg.ENVIRONMENT,
+            "demo_mode": cfg.SEED_DEMO_DATA,
+            "version": "2.0.0",
+        }
+
+    app.include_router(auth.router)
+    app.include_router(dashboard.router)
+    app.include_router(devices.router)
+    app.include_router(ports.router)
+    app.include_router(vlans.router)
+    app.include_router(routing.router)
+    app.include_router(policy.router)
+    app.include_router(cli.router)
+    app.include_router(backups.router)
+    app.include_router(bulk.router)
+    app.include_router(alerts.router)
+    app.include_router(finder.router)
+    app.include_router(logs.router)
+    app.include_router(users.router)
+    app.include_router(settings_api.router)
+    app.include_router(topology.router)
+    app.include_router(compliance.router)
+    app.include_router(approvals.router)
+
+    return app
+
+
+app = create_app()
