@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable
 
 import paramiko
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.host_key import SshHostKey
@@ -49,37 +50,30 @@ def _ensure_table(db: Session) -> None:
         _table_ready.add(id(bind))
 
 
-def fetch_server_key(host: str, port: int, timeout: float = 12, disabled_algorithms: dict | None = None) -> paramiko.PKey:
-    """Read the server host key only: key exchange, no authentication, no credentials sent."""
-    import socket
-
-    sock = socket.create_connection((host, port), timeout=timeout)
-    transport = paramiko.Transport(sock, disabled_algorithms=disabled_algorithms)
-    try:
-        transport.banner_timeout = timeout
-        transport.start_client(timeout=timeout)
-        key = transport.get_remote_server_key()
-    finally:
-        transport.close()
-    return key
-
-
-def verify_host_key(
+def check_server_key(
     host: str,
     port: int,
+    key: paramiko.PKey,
     *,
-    legacy_ssh: bool = False,
     session_factory: Callable[[], Session] | None = None,
-    timeout: float = 12,
 ) -> None:
-    """Raise HostKeyError unless the device key is acceptable under the current policy."""
+    """Raise HostKeyError unless the presented key is acceptable under the current policy.
+
+    Called with the key the authenticating transport actually negotiated (see PinningPolicy), so the
+    pin cannot be bypassed by a man in the middle that treats separate connections differently.
+    """
     policy = get_policy()
     if policy == POLICY_OFF:
         return
-    # legacy_ssh: netmiko is given disabled_algorithms={} (nothing disabled) for old devices; mirror that.
-    key = fetch_server_key(host, port, timeout, disabled_algorithms={} if legacy_ssh else None)
     fp = fingerprint_sha256(key)
     key_type = key.get_name()
+
+    def _mismatch(row: SshHostKey) -> HostKeyError:
+        return HostKeyError(
+            f"SSH host key değişti ({host}:{port}). Kayıtlı: {row.key_type} {row.fingerprint_sha256}; "
+            f"sunulan: {key_type} {fp}. Olası araya girme (MITM) veya cihaz değişimi; "
+            "kimlik bilgileri gönderilmedi. Cihaz bilinçli olarak değiştirildiyse kayıtlı anahtarı sıfırlayın."
+        )
 
     db = (session_factory or _default_factory)()
     try:
@@ -91,17 +85,40 @@ def verify_host_key(
                     f"SSH host key bilinmiyor ({host}:{port}, {key_type} {fp}); "
                     "SSH_HOST_KEY_POLICY=strict olduğu için bağlantı reddedildi."
                 )
-            db.add(SshHostKey(host=host, port=port, key_type=key_type, fingerprint_sha256=fp))
-            db.commit()
-            return
+            try:
+                db.add(SshHostKey(host=host, port=port, key_type=key_type, fingerprint_sha256=fp))
+                db.commit()
+                return
+            except IntegrityError:
+                # A parallel first connection stored the pin first: compare against it.
+                db.rollback()
+                row = db.query(SshHostKey).filter(SshHostKey.host == host, SshHostKey.port == port).first()
+                if row is None:
+                    raise
         if row.fingerprint_sha256 != fp or row.key_type != key_type:
-            raise HostKeyError(
-                f"SSH host key değişti ({host}:{port}). Kayıtlı: {row.key_type} {row.fingerprint_sha256}; "
-                f"sunulan: {key_type} {fp}. Olası araya girme (MITM) veya cihaz değişimi; "
-                "kimlik bilgileri gönderilmedi. Cihaz bilinçli olarak değiştirildiyse kayıtlı anahtarı sıfırlayın."
-            )
+            raise _mismatch(row)
     finally:
         db.close()
+
+
+class PinningPolicy(paramiko.MissingHostKeyPolicy):
+    """paramiko host-key policy that pins on the authenticating transport.
+
+    paramiko calls it after key exchange and before authentication, and only for hosts missing from
+    its (empty) host-key store, so the password is never sent to a key that failed the pin check.
+    """
+
+    def __init__(self, host: str, port: int, session_factory: Callable[[], Session] | None = None) -> None:
+        self.host = host
+        self.port = port
+        self.session_factory = session_factory
+
+    def missing_host_key(self, client, hostname, key) -> None:  # noqa: ANN001
+        try:
+            check_server_key(self.host, self.port, key, session_factory=self.session_factory)
+        except Exception:
+            client.close()
+            raise
 
 
 def forget_host_key(host: str, port: int, session_factory: Callable[[], Session] | None = None) -> bool:

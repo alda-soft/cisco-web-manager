@@ -3,9 +3,11 @@ import re
 import time
 from typing import Any
 
-from netmiko import ConnectHandler
+from app.services.host_key_service import HostKeyError, PinningPolicy
 
-from app.services.host_key_service import verify_host_key
+# Çağırana fingerprint dönmez; ayrıntı yalnızca sunucu tarafında kalır.
+HOST_KEY_ERROR_TEXT = "SSH host key değişmiş veya bilinmiyor; bağlantı reddedildi. Cihaz bilerek değiştirildiyse yetkili bir kullanıcı SSH host key'i sıfırlamalıdır."
+
 from app.drivers.base import (
     AclRuleEntry,
     ArpEntry,
@@ -105,6 +107,31 @@ class _CappedConnection:
         return cap_output(out) if isinstance(out, str) else out
 
 
+_PINNED_CLASSES: dict[type, type] = {}
+
+
+def _pinned_connection_class(device_type: str) -> type:
+    """Netmiko connection class whose paramiko client checks the pinned host key before authentication."""
+    from netmiko.ssh_dispatcher import ssh_dispatcher
+
+    base = ssh_dispatcher(device_type)
+    cls = _PINNED_CLASSES.get(base)
+    if cls is None:
+
+        class _Pinned(base):  # type: ignore[valid-type, misc]
+            def __init__(self, *args: Any, pin_policy: Any = None, **kwargs: Any) -> None:
+                self._pin_policy = pin_policy  # must exist before netmiko connects inside __init__
+                super().__init__(*args, **kwargs)
+
+            def _build_ssh_client(self) -> Any:
+                client = super()._build_ssh_client()  # empty host-key store (no system/alt keys loaded)
+                client.set_missing_host_key_policy(self._pin_policy)
+                return client
+
+        cls = _PINNED_CLASSES[base] = _Pinned
+    return cls
+
+
 class NetmikoCiscoDriver(BaseCiscoDriver):
     """Production Cisco IOS / IOS-XE / NX-OS driver using Netmiko + TextFSM (with regex fallbacks)."""
 
@@ -130,10 +157,10 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         return params
 
     def _connect(self) -> _CappedConnection:
-        """Validate device type, pin/verify the SSH host key (no credentials sent yet), then connect."""
+        """Validate device type, then connect; the SSH host key is pinned on this very transport."""
         validate_device_type(self.creds.device_type)
-        verify_host_key(self.creds.host, self.creds.port, legacy_ssh=self.creds.legacy_ssh)
-        return _CappedConnection(ConnectHandler(**self._conn_params()))
+        cls = _pinned_connection_class(self.creds.device_type)
+        return _CappedConnection(cls(**self._conn_params(), pin_policy=PinningPolicy(self.creds.host, self.creds.port)))
 
     def _send_config(self, conn: Any, commands: list[str]) -> Any:
         self._check_lines(commands)
@@ -176,7 +203,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         except Exception as exc:
             return ConnectionTestResult(
                 success=False,
-                message=f"SSH bağlantı hatası: {exc}",
+                message=f"SSH bağlantı hatası: {HOST_KEY_ERROR_TEXT if isinstance(exc, HostKeyError) else exc}",
                 latency_ms=int((time.perf_counter() - start) * 1000),
             )
 
@@ -652,7 +679,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
                 output = str(conn.send_command(command))
             return CommandExecResult(True, [command], output, int((time.perf_counter() - start) * 1000))
         except Exception as exc:
-            return CommandExecResult(False, [command], f"CLI hatası: {exc}", int((time.perf_counter() - start) * 1000))
+            return CommandExecResult(False, [command], f"CLI hatası: {HOST_KEY_ERROR_TEXT if isinstance(exc, HostKeyError) else exc}", int((time.perf_counter() - start) * 1000))
 
     def get_capabilities(self) -> DeviceCapabilities:
         """Real multi-layer BGP capability probe for IOS, IOS-XE, and NX-OS."""

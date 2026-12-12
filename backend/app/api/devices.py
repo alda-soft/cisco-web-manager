@@ -7,7 +7,7 @@ import time
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_client_ip, require_permission
@@ -72,6 +72,15 @@ def _require_credential_rights(user: User) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Kimlik kasası profilini bir cihaza bağlamak için kimlik yönetimi yetkisi gerekir.",
         )
+
+
+def _forget_unshared_host_key(db: Session, host: str, port: int, *, excluding_device_id: int | None = None) -> None:
+    """Drop the pinned SSH key for host:port only when no other device row still uses that address."""
+    q = select(func.count()).select_from(Device).where(Device.ip_address == host, Device.ssh_port == port)
+    if excluding_device_id is not None:
+        q = q.where(Device.id != excluding_device_id)
+    if not db.scalar(q):
+        forget_host_key(host, port)
 
 
 def _forbid_scoped_inventory_change(db: Session, user: User) -> None:
@@ -618,7 +627,11 @@ async def import_devices_csv(
         target=file.filename or "csv",
         summary=f"CSV ile toplu cihaz aktarımı: {created} eklendi, {skipped} atlandı.",
     )
-    return {"created": created, "skipped": skipped, "message": f"{created} cihaz eklendi, {skipped} satır atlandı."}
+    message = f"{created} cihaz eklendi, {skipped} satır atlandı."
+    without_profile = created if default_profile is None else 0
+    if without_profile:
+        message += " Cihazlara credential profili atanmadı; bağlantı için yetkili bir kullanıcının profil ataması gerekir."
+    return {"created": created, "skipped": skipped, "created_without_profile": without_profile, "message": message}
 
 
 @router.post("/devices", response_model=DeviceOut, status_code=status.HTTP_201_CREATED)
@@ -714,11 +727,22 @@ def update_device(
         # Changing where/how a vault-credentialed device is reached would replay the vault secret elsewhere.
         if payload.credential_profile_id is not None and payload.credential_profile_id != device.credential_profile_id:
             _require_credential_rights(current_user)
-        if device.credential_profile_id is not None:
-            for field in ("ip_address", "ssh_port", "driver_mode", "device_type"):
-                new_val = getattr(payload, field)
-                if new_val is not None and new_val != getattr(device, field):
-                    _require_credential_rights(current_user)
+        has_custom_secrets = bool(device.encrypted_custom_password or device.encrypted_custom_enable_secret)
+        if device.credential_profile_id is not None or has_custom_secrets:
+            # Stored custom secrets are replaced (not replayed) only when the same request supplies a new
+            # password, and the enable secret too if one is stored; a vault profile can never be exempt.
+            secrets_replaced = (
+                device.credential_profile_id is None
+                and bool(payload.custom_password)
+                and (not device.encrypted_custom_enable_secret or payload.custom_enable_secret is not None)
+            )
+            if not secrets_replaced:
+                for field in ("ip_address", "ssh_port", "driver_mode", "device_type", "legacy_ssh"):
+                    new_val = getattr(payload, field)
+                    if new_val is not None and new_val != getattr(device, field):
+                        _require_credential_rights(current_user)
+
+    old_host, old_port = device.ip_address, device.ssh_port
 
     for field in [
         "hostname",
@@ -746,6 +770,9 @@ def update_device(
         )
 
     db.commit()
+    # Pin sıfırlama MANAGE_CREDENTIALS gerektirir; yetkisiz taşımada eski pin kalır (yetim pin zararsızdır).
+    if (device.ip_address, device.ssh_port) != (old_host, old_port) and _can_manage_credentials(current_user):
+        _forget_unshared_host_key(db, old_host, old_port, excluding_device_id=device.id)
     _ensure_location_exists(db, device.location)
     log_audit(
         db,
@@ -809,7 +836,8 @@ def delete_device(
     db.execute(delete(UserDeviceAccess).where(UserDeviceAccess.device_id == device.id))
     db.delete(device)
     db.commit()
-    forget_host_key(host, port)
+    if _can_manage_credentials(current_user):
+        _forget_unshared_host_key(db, host, port)
     log_audit(
         db,
         user_id=current_user.id,

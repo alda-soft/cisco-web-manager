@@ -30,9 +30,11 @@ from app.api import (
 from app.models import approval as _approval_model  # noqa: F401
 from app.config import get_settings, validate_startup_settings
 from app.database import Base, SessionLocal, engine
+from app.core.store import get_state_store
 from app.services.alert_service import collect_health_and_evaluate
 from app.services.backup_service import backup_all_online_devices
 from app.services.command_safety import UnsafeCommandError
+from app.services.host_key_service import HostKeyError
 from app.services.seed import seed_initial_data
 from app.services.settings_service import get_backup_settings
 
@@ -104,6 +106,17 @@ async def lifespan(_: FastAPI):
     finally:
         db.close()
 
+    # Executions interrupted by a crash/restart must not stay "executing" forever.
+    db = SessionLocal()
+    try:
+        from app.api import approvals as _appr  # lazy: keep import of main independent of approvals internals
+
+        getattr(_appr, "fail_stale_executing", lambda *a, **k: None)(db)
+    except Exception as exc:
+        logger.warning("Stale approval cleanup skipped: %s", exc)
+    finally:
+        db.close()
+
     scheduler_task = asyncio.create_task(_scheduled_backup_loop())
     health_task = asyncio.create_task(_periodic_health_poller())
     try:
@@ -144,8 +157,26 @@ def create_app() -> FastAPI:
     async def _unsafe_command_handler(_: Request, exc: UnsafeCommandError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+    @app.exception_handler(HostKeyError)
+    async def _host_key_handler(_: Request, __: HostKeyError):
+        # Static text only: never echo key material or fingerprints to the caller.
+        return JSONResponse(
+            status_code=502,
+            content={
+                "detail": "Cihazın SSH host key doğrulaması başarısız (anahtar değişmiş veya bilinmiyor); "
+                "kimlik bilgileri gönderilmedi. Cihaz bilinçli olarak değiştirildiyse yönetici "
+                "'host key sıfırla' işlemiyle kayıtlı anahtarı sıfırlayabilir."
+            },
+        )
+
     @app.get("/api/health", tags=["Health"])
     def health():
+        client = getattr(get_state_store(), "_client", None)  # only RedisStateStore has one
+        if client is not None:
+            try:
+                client.ping()
+            except Exception:
+                return JSONResponse(status_code=503, content={"status": "unavailable"})
         return {
             "status": "ok",
             "app": cfg.APP_NAME,
