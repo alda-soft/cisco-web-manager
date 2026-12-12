@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CheckCircle2, PlugZap, Plus, X, XCircle } from 'lucide-react';
 import { apiRequest, ApiError } from '../lib/api';
+import { useAuth } from '../context/AuthContext';
 import type { CredentialProfile, DeviceItem, DeviceLocationItem } from '../types';
 
 interface DeviceModalProps {
@@ -20,6 +21,9 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
   onClose,
   onSaved,
 }) => {
+  const { hasPermission } = useAuth();
+  // Binding a vault profile needs manage_credentials (backend: devices.py _require_credential_rights).
+  const canBindProfile = hasPermission('manage_credentials');
   const [hostname, setHostname] = useState(device?.hostname || '');
   const [ipAddress, setIpAddress] = useState(device?.ip_address || '');
   const [sshPort, setSshPort] = useState(device?.ssh_port || 22);
@@ -37,10 +41,14 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
   const [creatingLocation, setCreatingLocation] = useState(false);
   const [tags, setTags] = useState(device?.tags || '');
   const [credMode, setCredMode] = useState<'profile' | 'custom'>(
-    device?.credential_profile_id || (!device && credentials.length > 0) ? 'profile' : 'custom'
+    device?.credential_profile_id || (!device && canBindProfile && credentials.length > 0) ? 'profile' : 'custom'
   );
   const [profileId, setProfileId] = useState<string>(
-    device?.credential_profile_id ? String(device.credential_profile_id) : credentials[0] ? String(credentials[0].id) : ''
+    device?.credential_profile_id
+      ? String(device.credential_profile_id)
+      : canBindProfile && credentials[0]
+        ? String(credentials[0].id)
+        : ''
   );
   const [customUsername, setCustomUsername] = useState('');
   const [customPassword, setCustomPassword] = useState('');
@@ -295,7 +303,13 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setCredMode('profile')}
-                  className={`rounded-md px-2.5 py-1 ${
+                  disabled={!canBindProfile && !device?.credential_profile_id}
+                  title={
+                    !canBindProfile && !device?.credential_profile_id
+                      ? 'Vault profili bağlamak için kimlik yönetimi (manage_credentials) yetkisi gerekir.'
+                      : undefined
+                  }
+                  className={`rounded-md px-2.5 py-1 disabled:cursor-not-allowed disabled:opacity-40 ${
                     credMode === 'profile'
                       ? 'bg-cyan-50 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-300'
                       : 'text-slate-500 dark:text-slate-400'
@@ -321,6 +335,7 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
               <select
                 value={profileId}
                 onChange={(e) => setProfileId(e.target.value)}
+                disabled={!canBindProfile}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
               >
                 <option value="">Profil seçiniz...</option>
@@ -331,6 +346,13 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                 ))}
               </select>
             ) : (
+              <>
+              {!canBindProfile && !device && (
+                <p className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  Vault profili bağlama yetkiniz yok. Cihaza özel kimlik girebilir veya alanları boş bırakıp bir yöneticinin
+                  sonradan atamasını isteyebilirsiniz.
+                </p>
+              )}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <input
                   value={customUsername}
@@ -353,6 +375,7 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                   className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-white"
                 />
               </div>
+              </>
             )}
           </div>
 

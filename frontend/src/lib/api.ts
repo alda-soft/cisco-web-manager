@@ -29,6 +29,37 @@ export class ApiError extends Error {
   }
 }
 
+function statusMessage(status: number): string {
+  if (status === 413) return 'İstek çok büyük.';
+  if (status === 429) return 'Çok fazla istek; lütfen biraz bekleyin.';
+  if (status === 502 || status === 503 || status === 504) return 'Sunucuya ulaşılamıyor.';
+  return `HTTP ${status}`;
+}
+
+// FastAPI `detail` may be a string, a pydantic 422 array of {loc,msg,type}, or an object.
+function formatDetail(detail: unknown): string {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail.map((d) => {
+      const raw =
+        d && typeof d === 'object' && typeof (d as { msg?: unknown }).msg === 'string'
+          ? (d as { msg: string }).msg
+          : typeof d === 'string'
+            ? d
+            : JSON.stringify(d);
+      return raw.replace(/^Value error,\s*/, '');
+    });
+    return Array.from(new Set(msgs)).join(' ');
+  }
+  if (detail && typeof detail === 'object') {
+    const o = detail as { message?: unknown; msg?: unknown };
+    if (typeof o.message === 'string') return o.message;
+    if (typeof o.msg === 'string') return o.msg;
+    return JSON.stringify(detail);
+  }
+  return '';
+}
+
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers = new Headers(options.headers || {});
@@ -46,12 +77,12 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   }
 
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
+    let detail = statusMessage(res.status);
     try {
       const data = await res.json();
-      detail = data.detail || data.message || detail;
+      detail = formatDetail(data?.detail) || (typeof data?.message === 'string' ? data.message : '') || detail;
     } catch {
-      // ignore json parse error
+      // non-JSON body (e.g. nginx HTML error page): keep the status-based message
     }
     throw new ApiError(res.status, detail);
   }

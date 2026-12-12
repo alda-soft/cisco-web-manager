@@ -152,12 +152,17 @@ export const RoutingTab: React.FC<RoutingTabProps> = ({ deviceId }) => {
     }
   };
 
+  const DEFAULT_ROUTE_MSG =
+    'Varsayılan rota (0.0.0.0/0) web arayüzünden değiştirilemez; cihaz konsolundan değiştirilmelidir.';
+  const isDefaultRouteInput = dest.trim() === '0.0.0.0' && mask.trim() === '0.0.0.0';
+
   const deleteStatic = async (r: RouteItem) => {
     const destIp = r.network.split('/')[0];
-    const warn =
-      r.network === '0.0.0.0/0'
-        ? 'DİKKAT: Varsayılan rotayı (0.0.0.0/0) silmek cihaza erişimi kesebilir! Devam etmek istiyor musunuz?'
-        : `${r.network} -> ${r.next_hop} static rotasını silmek istediğinize emin misiniz?`;
+    if (r.network === '0.0.0.0/0') {
+      setError(DEFAULT_ROUTE_MSG);
+      return;
+    }
+    const warn = `${r.network} -> ${r.next_hop} static rotasını silmek istediğinize emin misiniz?`;
     if (!window.confirm(warn)) return;
     setError(null);
     setNotice(null);
@@ -304,6 +309,9 @@ export const RoutingTab: React.FC<RoutingTabProps> = ({ deviceId }) => {
               <div>
                 <label className="mb-1 block text-[11px] text-slate-500 dark:text-slate-400">Subnet Mask</label>
                 <input required value={mask} onChange={(e) => setMask(e.target.value)} className={`${inputCls} font-mono`} />
+                {isDefaultRouteInput && (
+                  <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">{DEFAULT_ROUTE_MSG}</p>
+                )}
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-slate-500 dark:text-slate-400">Next-Hop IPv4</label>
@@ -470,8 +478,9 @@ export const RoutingTab: React.FC<RoutingTabProps> = ({ deviceId }) => {
                       {r.protocol.startsWith('S') && (
                         <button
                           onClick={() => deleteStatic(r)}
-                          title="Static Route Sil"
-                          className="rounded-lg border border-slate-300 bg-white p-1 text-slate-500 hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:bg-transparent dark:text-slate-400 dark:hover:border-rose-500/40 dark:hover:text-rose-400"
+                          disabled={r.network === '0.0.0.0/0'}
+                          title={r.network === '0.0.0.0/0' ? DEFAULT_ROUTE_MSG : 'Static Route Sil'}
+                          className="rounded-lg border disabled:cursor-not-allowed disabled:opacity-40 border-slate-300 bg-white p-1 text-slate-500 hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:bg-transparent dark:text-slate-400 dark:hover:border-rose-500/40 dark:hover:text-rose-400"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>

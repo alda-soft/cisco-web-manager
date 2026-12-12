@@ -64,10 +64,13 @@ export const PortEditModal: React.FC<PortEditModalProps> = ({
 
   const buildPayload = () => {
     const payload: Record<string, unknown> = {
-      description,
       admin_state: adminState,
       save_config: saveConfig,
     };
+    // Only send the description when edited: an existing non-ASCII description would be rejected otherwise.
+    if (description !== port.description) {
+      payload.description = description;
+    }
     if (vlanId.trim() !== '' && !Number.isNaN(Number(vlanId))) {
       payload.vlan_id = Number(vlanId);
     }
@@ -241,8 +244,13 @@ export const PortEditModal: React.FC<PortEditModalProps> = ({
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="Örn: PC-AHMET-MUHASEBE"
+                  maxLength={200}
                   className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-cyan-500 focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:placeholder-slate-500"
                 />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Yalnızca yazdırılabilir ASCII karakterler kabul edilir (en fazla 200); ş, ı, ğ gibi Türkçe karakterler ve
+                  “?” switch CLI yolunda desteklenmez.
+                </p>
               </div>
 
               <div>

@@ -41,6 +41,8 @@ export const SettingsPage: React.FC = () => {
     full_name?: string | null;
     email?: string | null;
     groups?: string[];
+    category?: string;
+    detail?: string;
   } | null>(null);
 
   // RADIUS inline test state (supports 2-step Access-Challenge OTP)
@@ -55,12 +57,19 @@ export const SettingsPage: React.FC = () => {
     message: string;
     matched_role?: string | null;
     attributes?: string[];
+    category?: string;
+    detail?: string;
   } | null>(null);
 
   // SMTP inline test state
   const [smtpTestEmail, setSmtpTestEmail] = useState('');
   const [testingSmtp, setTestingSmtp] = useState(false);
-  const [smtpTestResult, setSmtpTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [smtpTestResult, setSmtpTestResult] = useState<{
+    success: boolean;
+    message: string;
+    category?: string;
+    detail?: string;
+  } | null>(null);
 
   const inputCls =
     'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white';
@@ -154,6 +163,8 @@ export const SettingsPage: React.FC = () => {
         matched_role?: string | null;
         challenge_state?: string;
         attributes?: string[];
+        category?: string;
+        detail?: string;
       }>('/api/settings/test-radius', {
         method: 'POST',
         body: JSON.stringify({
@@ -202,6 +213,8 @@ export const SettingsPage: React.FC = () => {
         full_name?: string | null;
         email?: string | null;
         groups?: string[];
+        category?: string;
+        detail?: string;
       }>('/api/settings/test-ad', {
         method: 'POST',
         body: JSON.stringify({
@@ -233,7 +246,7 @@ export const SettingsPage: React.FC = () => {
     setTestingSmtp(true);
     setSmtpTestResult(null);
     try {
-      const res = await apiRequest<{ success: boolean; message: string }>('/api/settings/test-smtp', {
+      const res = await apiRequest<{ success: boolean; message: string; category?: string; detail?: string }>('/api/settings/test-smtp', {
         method: 'POST',
         body: JSON.stringify({
           smtp: cfg.smtp,
@@ -475,6 +488,12 @@ export const SettingsPage: React.FC = () => {
                   )}
                   <div className="min-w-0 flex-1 space-y-1">
                     <div>{adTestResult.message}</div>
+                    {!adTestResult.success && (adTestResult.category || adTestResult.detail) && (
+                      <div className="pt-1 text-[11px] opacity-90">
+                        {adTestResult.category && <span className="font-semibold">[{adTestResult.category}] </span>}
+                        {adTestResult.detail}
+                      </div>
+                    )}
                     {adTestResult.groups && adTestResult.groups.length > 0 && (
                       <div className="pt-1 text-[11px] opacity-90">
                         <span className="font-semibold">Kullanıcının AD Grupları:</span>{' '}
@@ -847,6 +866,12 @@ export const SettingsPage: React.FC = () => {
                   )}
                   <div className="min-w-0 flex-1 space-y-1">
                     <div>{radTestResult.message}</div>
+                    {!radTestResult.success && (radTestResult.category || radTestResult.detail) && (
+                      <div className="pt-1 text-[11px] opacity-90">
+                        {radTestResult.category && <span className="font-semibold">[{radTestResult.category}] </span>}
+                        {radTestResult.detail}
+                      </div>
+                    )}
                     {radTestResult.attributes && radTestResult.attributes.length > 0 && (
                       <div className="pt-1 text-[11px] opacity-90">
                         <span className="font-semibold">Dönen RADIUS Öznitelikleri:</span>{' '}
@@ -970,7 +995,15 @@ export const SettingsPage: React.FC = () => {
                 ) : (
                   <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
                 )}
-                <span>{smtpTestResult.message}</span>
+                <span>
+                  {smtpTestResult.message}
+                  {!smtpTestResult.success && (smtpTestResult.category || smtpTestResult.detail) && (
+                    <span className="block pt-1 text-[11px] opacity-90">
+                      {smtpTestResult.category && <span className="font-semibold">[{smtpTestResult.category}] </span>}
+                      {smtpTestResult.detail}
+                    </span>
+                  )}
+                </span>
               </div>
             )}
           </div>
@@ -1163,6 +1196,7 @@ export const SettingsPage: React.FC = () => {
                 placeholder="https://outlook.office.com/webhook/..."
                 className={inputCls}
               />
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">Yalnızca https:// adresleri kabul edilir.</p>
             </div>
             <div>
               <label className="mb-1 block text-xs text-slate-600 dark:text-slate-400">Slack Incoming Webhook URL</label>
@@ -1172,6 +1206,7 @@ export const SettingsPage: React.FC = () => {
                 placeholder="https://hooks.slack.com/services/..."
                 className={inputCls}
               />
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">Yalnızca https:// adresleri kabul edilir.</p>
             </div>
             <div>
               <label className="mb-1 flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
