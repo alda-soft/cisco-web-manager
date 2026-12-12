@@ -88,7 +88,8 @@ def execute_safe_cli(
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
 
-    allowed, blocked_reason = evaluate_cli_command(payload.command, payload.mode)
+    can_unmask = has_permission(current_user.role, Permission.VIEW_UNMASKED_CONFIG)
+    allowed, blocked_reason = evaluate_cli_command(payload.command, payload.mode, can_unmask)
     if not allowed:
         log_audit(
             db,
@@ -125,7 +126,6 @@ def execute_safe_cli(
     driver = get_driver_for_device(device)
     if payload.mode == "read":
         res = driver.run_cli_show(payload.command)
-        can_unmask = has_permission(current_user.role, Permission.VIEW_UNMASKED_CONFIG)
         out_text = res.output if can_unmask else mask_cisco_config(res.output)
         log_command(
             db,
@@ -176,6 +176,9 @@ def execute_safe_cli(
             success=res.success,
             duration_ms=res.duration_ms,
         )
+        # Mask line by line BEFORE joining (any role): stored audit text must never hold a secret,
+        # independent of how the masker treats a joined string.
+        masked_lines = [mask_cisco_config(ln) for ln in lines]
         log_audit(
             db,
             user_id=current_user.id,
@@ -185,9 +188,9 @@ def execute_safe_cli(
             device_id=device.id,
             device_hostname=device.hostname,
             action="cli_config_execute",
-            target=lines[0][:100],
-            after_state={"commands": lines},
-            summary=f"Güvenli CLI (Config Modu): {'; '.join(lines)[:250]}",
+            target=masked_lines[0][:100],
+            after_state={"commands": masked_lines},
+            summary=f"Güvenli CLI (Config Modu): {'; '.join(masked_lines)[:250]}",
             status="success" if res.success else "failed",
         )
         return CliExecuteResponse(

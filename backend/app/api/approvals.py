@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from typing import Any
 
@@ -28,7 +28,11 @@ from app.services.scope_service import assert_device_access, get_allowed_device_
 router = APIRouter(prefix="/api/approvals", tags=["4-Eyes Change Approval"])
 
 MAX_COMMANDS = 200
-_INTERFACE_RE = re.compile(r"^(?:do\s+)?int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+(.+)$", re.IGNORECASE)
+# `interface X`, also behind do/no/default prefixes (`default interface range ...`, `no interface X`)
+_INTERFACE_RE = re.compile(
+    r"^(?:(?:do|no|default|def|defa|defau|defaul)\s+)*int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+(.+)$",
+    re.IGNORECASE,
+)
 
 
 def _split_commands(raw: list[str]) -> list[str]:
@@ -81,6 +85,49 @@ def _helpdesk_port_guard(db: Session, role: str, device_ids: list[int], lines: l
             if reason:
                 return f"{device.hostname}: {reason}"
     return None
+
+
+def fail_stale_executing(db: Session, older_than_minutes: int = 30) -> int:
+    """Mark requests stuck in `executing` (e.g. process died mid-run) as `failed`; returns the row count."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=older_than_minutes)
+    stale = list(
+        db.scalars(
+            select(ChangeRequest).where(
+                ChangeRequest.status == "executing",
+                ChangeRequest.reviewed_at.is_not(None),
+                ChangeRequest.reviewed_at < cutoff,
+            )
+        ).all()
+    )
+    count = 0
+    for req in stale:
+        claim = db.execute(
+            update(ChangeRequest)
+            .where(ChangeRequest.id == req.id, ChangeRequest.status == "executing")
+            .values(
+                status="failed",
+                executed_at=datetime.now(timezone.utc),
+                execution_result_json=json.dumps(
+                    {"succeeded": 0, "failed": 0, "skipped": 0, "items": [], "error": "Yürütme zaman aşımı: talep 'executing' durumunda takılı kaldı."},
+                    ensure_ascii=False,
+                ),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        if claim.rowcount != 1:
+            continue
+        count += 1
+        log_audit(
+            db,
+            user_id=None,
+            username="system",
+            action="change_request_stale_failed",
+            target=f"CHG#{req.id}",
+            summary=f"CHG#{req.id} {older_than_minutes} dakikadan uzun süre 'executing' durumunda kaldı; 'failed' olarak işaretlendi.",
+            status="failed",
+        )
+    return count
 
 
 def _visible_to(viewer_allowed: set[int] | None, device_ids: list[int]) -> bool:
@@ -209,6 +256,7 @@ def list_change_requests(
             "executed": sum(1 for r in rows if r.status == "executed"),
             "rejected": sum(1 for r in rows if r.status == "rejected"),
             "failed": sum(1 for r in rows if r.status == "failed"),
+            "executing": sum(1 for r in rows if r.status == "executing"),
         },
     }
 
@@ -348,11 +396,11 @@ def approve_and_execute_change_request(
     db.commit()
     if claim.rowcount != 1:
         raise HTTPException(status_code=409, detail="Bu talep başka bir işlem tarafından zaten işleniyor veya işlendi.")
-    db.refresh(req)
 
-    client_ip = get_client_ip(request)
     results: list[dict[str, Any]] = []
     try:
+        db.refresh(req)
+        client_ip = get_client_ip(request)
         if device_ids:
             with ThreadPoolExecutor(max_workers=min(5, len(device_ids))) as pool:
                 futs = [
@@ -371,33 +419,44 @@ def approve_and_execute_change_request(
                 ]
                 for f in as_completed(futs):
                     results.append(f.result())
+        results.sort(key=lambda r: str(r.get("hostname", "")))
+        succeeded = sum(1 for r in results if r["status"] == "success")
+        failed = sum(1 for r in results if r["status"] == "failed")
+        skipped = sum(1 for r in results if r["status"] == "skipped")
+
+        now = datetime.now(timezone.utc)
+        req.review_comment = payload.comment.strip() or "Onaylandı ve uygulandı."
+        req.executed_at = now
+        req.status = "executed" if (failed == 0 and succeeded > 0) else ("failed" if succeeded == 0 else "executed")
+        req.execution_result_json = json.dumps(
+            {
+                "succeeded": succeeded,
+                "failed": failed,
+                "skipped": skipped,
+                "items": results,
+            },
+            ensure_ascii=False,
+        )
+        db.commit()
+        db.refresh(req)
     except Exception as exc:
-        req.status = "failed"
-        req.executed_at = datetime.now(timezone.utc)
-        req.execution_result_json = json.dumps({"succeeded": 0, "failed": 0, "skipped": 0, "items": [], "error": str(exc)[:500]})
+        # Anything after the claim must not leave the request stuck in `executing`
+        db.rollback()
+        db.execute(
+            update(ChangeRequest)
+            .where(ChangeRequest.id == request_id, ChangeRequest.status == "executing")
+            .values(
+                status="failed",
+                executed_at=datetime.now(timezone.utc),
+                execution_result_json=json.dumps(
+                    {"succeeded": 0, "failed": 0, "skipped": 0, "items": [], "error": str(exc)[:500]},
+                    ensure_ascii=False,
+                ),
+            )
+            .execution_options(synchronize_session=False)
+        )
         db.commit()
         raise
-
-    results.sort(key=lambda r: str(r.get("hostname", "")))
-    succeeded = sum(1 for r in results if r["status"] == "success")
-    failed = sum(1 for r in results if r["status"] == "failed")
-    skipped = sum(1 for r in results if r["status"] == "skipped")
-
-    now = datetime.now(timezone.utc)
-    req.review_comment = payload.comment.strip() or "Onaylandı ve uygulandı."
-    req.executed_at = now
-    req.status = "executed" if (failed == 0 and succeeded > 0) else ("failed" if succeeded == 0 else "executed")
-    req.execution_result_json = json.dumps(
-        {
-            "succeeded": succeeded,
-            "failed": failed,
-            "skipped": skipped,
-            "items": results,
-        },
-        ensure_ascii=False,
-    )
-    db.commit()
-    db.refresh(req)
 
     log_audit(
         db,

@@ -27,7 +27,6 @@ from app.services.command_safety import (
     UnsafeCommandError,
     assert_safe_line,
     assert_safe_lines,
-    assert_safe_token,
 )
 from app.services.logging_service import log_audit, log_command
 from app.services.port_service import take_pre_change_snapshot
@@ -35,6 +34,8 @@ from app.services.scope_service import assert_device_access, get_allowed_device_
 
 router = APIRouter(prefix="/api/bulk", tags=["Bulk Operations Engine"])
 
+# printable ASCII, no whitespace / control chars / "?" (the template does not quote the community)
+_SNMP_COMMUNITY_RE = re.compile(r"[\x21-\x3e\x40-\x7e]{1,32}")
 _HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 _TRAP_LEVELS = {
     "emergencies", "alerts", "critical", "errors", "warnings", "notifications", "informational", "debugging",
@@ -129,10 +130,11 @@ def _build_bulk_commands(template_type: str, params: dict[str, Any]) -> tuple[st
         contact = str(params.get("contact") or "").strip()
         cmds = []
         if community:
-            try:
-                assert_safe_token(community, max_length=32)
-            except UnsafeCommandError as exc:
-                raise _bad(f"Geçersiz SNMP community: {exc}")
+            if not _SNMP_COMMUNITY_RE.fullmatch(community):
+                raise _bad(
+                    "Geçersiz SNMP community: 1-32 karakter, boşluk/kontrol karakteri/'?' içermeyen "
+                    "yazdırılabilir ASCII olmalıdır."
+                )
             cmds.append(f"snmp-server community {community} {'RW' if access == 'RW' else 'RO'}")
         if location:
             cmds.append(f"snmp-server location {_line_param(location, 'SNMP location')}")
