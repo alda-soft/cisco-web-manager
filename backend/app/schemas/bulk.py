@@ -1,6 +1,8 @@
 from datetime import datetime
 from typing import Any
-from pydantic import BaseModel, Field
+import json
+
+from pydantic import BaseModel, Field, field_validator
 
 
 class BulkOperationRequest(BaseModel):
@@ -8,9 +10,16 @@ class BulkOperationRequest(BaseModel):
         ...,
         pattern="^(create_vlan|set_ntp|set_syslog|set_banner|set_snmp|custom_config)$",
     )
-    device_ids: list[int] = Field(..., min_length=1)
+    device_ids: list[int] = Field(..., min_length=1, max_length=200)
     params: dict[str, Any] = Field(default_factory=dict)
     save_config: bool = True
+
+    @field_validator("params")
+    @classmethod
+    def _params_size(cls, v: dict[str, Any]) -> dict[str, Any]:
+        if len(v) > 20 or len(json.dumps(v, default=str)) > 65536:
+            raise ValueError("params çok büyük (en fazla 64 KB / 20 anahtar).")
+        return v
 
 
 class BulkDryRunTarget(BaseModel):

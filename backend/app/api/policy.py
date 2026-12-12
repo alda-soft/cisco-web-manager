@@ -13,9 +13,10 @@ from app.database import get_db
 from app.drivers.factory import get_driver_for_device
 from app.models.device import Device
 from app.models.user import User
-from app.services.backup_service import create_device_backup
+from app.services.command_safety import UnsafeCommandError, assert_safe_line
 from app.services.logging_service import log_audit, log_command
-from app.services.settings_service import get_backup_settings, get_security_settings
+from app.services.port_service import take_pre_change_snapshot
+from app.services.settings_service import get_security_settings
 
 router = APIRouter(
     prefix="/api/devices/{device_id}/policy",
@@ -24,7 +25,6 @@ router = APIRouter(
 )
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_\-\.]+$")
-_SAFE_INLINE_RE = re.compile(r"[\r\n]+")
 
 
 def _clean_name(val: str, label: str) -> str:
@@ -35,7 +35,12 @@ def _clean_name(val: str, label: str) -> str:
 
 
 def _clean_line(val: str) -> str:
-    return _SAFE_INLINE_RE.sub(" ", val).strip()
+    # Control characters (CR/LF/Ctrl-U ...) and '?' are rejected rather than rewritten
+    cleaned = val.strip()
+    try:
+        return assert_safe_line(cleaned)
+    except UnsafeCommandError as exc:
+        raise HTTPException(status_code=422, detail=f"Geçersiz değer: {exc}")
 
 
 def _load_device(db: Session, device_id: int) -> Device:
@@ -86,7 +91,7 @@ class AclRuleRequest(BaseModel):
 
 class AclDeleteRequest(BaseModel):
     acl_name: str
-    acl_type: str = "extended"
+    acl_type: str = Field(default="extended", pattern="^(extended|standard)$")
     seq: int
 
 
@@ -159,24 +164,19 @@ def _run_audited_policy_op(
 ):
     store = get_state_store()
     lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
         raise HTTPException(status_code=409, detail="Cihaz üzerinde başka bir işlem devam ediyor.")
 
     try:
-        if get_backup_settings(db).pre_change_snapshot:
-            try:
-                create_device_backup(
-                    db,
-                    device,
-                    created_by=user.username,
-                    trigger_type="pre_change",
-                    note=f"{action} ({target}) öncesi otomatik snapshot",
-                    user_id=user.id,
-                    role=user.role,
-                    ip_address=client_ip,
-                )
-            except Exception:
-                pass
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=user.username,
+            user_id=user.id,
+            role=user.role,
+            client_ip=client_ip,
+            note=f"{action} ({target}) öncesi otomatik snapshot",
+        )
 
         driver = get_driver_for_device(device)
         res = op_fn(driver)

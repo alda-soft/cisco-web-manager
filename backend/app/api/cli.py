@@ -13,6 +13,7 @@ from app.models.device import Device
 from app.models.user import User
 from app.services.cli_policy import CLI_DIAGNOSTIC_PRESETS, evaluate_cli_command
 from app.services.logging_service import log_audit, log_command
+from app.services.port_service import take_pre_change_snapshot
 
 router = APIRouter(
     prefix="/api/devices/{device_id}/cli",
@@ -149,11 +150,20 @@ def execute_safe_cli(
     # Config mode (L3 / Super Admin)
     store = get_state_store()
     lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
         raise HTTPException(status_code=409, detail="Cihazda başka bir işlem yürütülüyor.")
 
     try:
         lines = [ln.strip() for ln in payload.command.splitlines() if ln.strip()]
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=current_user.username,
+            user_id=current_user.id,
+            role=current_user.role,
+            client_ip=ip,
+            note="CLI config modu öncesi otomatik snapshot",
+        )
         res = driver.execute_config_commands(lines)
         log_command(
             db,

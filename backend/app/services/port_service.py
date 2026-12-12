@@ -1,10 +1,11 @@
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import re
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.rbac import Permission, has_permission
+from app.core.rbac import Permission, Role, has_permission
 from app.core.store import get_state_store
 from app.drivers.base import PortData
 from app.drivers.factory import get_driver_for_device
@@ -19,16 +20,96 @@ from app.schemas.port import (
     VlanOut,
 )
 from app.services.backup_service import create_device_backup
+from app.services.command_safety import UnsafeCommandError, assert_safe_line
 from app.services.logging_service import log_audit, log_command
 from app.services.settings_service import get_backup_settings, get_security_settings
 
-_SAFE_DESC_RE = re.compile(r"[\r\n]+")
+_RESERVED_VLANS = {1, 1002, 1003, 1004, 1005}
+_MGMT_VLAN_NAME_RE = re.compile(r"(?i)mgmt|management|yonetim|yönetim")
 
 
 def _sanitize_description(desc: str) -> str:
-    # Prevent CLI newline injection
-    cleaned = _SAFE_DESC_RE.sub(" ", desc).strip()
-    return cleaned[:200]
+    # Control characters (CR/LF/Ctrl-U ...) and '?' are rejected, not silently rewritten
+    cleaned = desc.strip()[:200]
+    try:
+        return assert_safe_line(cleaned)
+    except UnsafeCommandError as exc:
+        raise HTTPException(status_code=422, detail=f"Geçersiz açıklama: {exc}")
+
+
+def take_pre_change_snapshot(
+    db: Session,
+    device: Device,
+    *,
+    username: str,
+    user_id: int | None,
+    role: str,
+    client_ip: str,
+    note: str,
+) -> None:
+    """Pre-change snapshot, fail-closed: on failure write an audit entry and abort the change (503)."""
+    if not get_backup_settings(db).pre_change_snapshot:
+        return
+    try:
+        create_device_backup(
+            db,
+            device,
+            created_by=username,
+            trigger_type="pre_change",
+            note=note,
+            user_id=user_id,
+            role=role,
+            ip_address=client_ip,
+        )
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        log_audit(
+            db,
+            user_id=user_id,
+            username=username,
+            role=role,
+            ip_address=client_ip,
+            device_id=device.id,
+            device_hostname=device.hostname,
+            action="pre_change_snapshot_failed",
+            target=device.hostname,
+            summary=f"Değişiklik öncesi yedek alınamadı, işlem iptal edildi: {str(exc)[:200]}",
+            status="failed",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Değişiklik öncesi yapılandırma yedeği alınamadı; güvenlik nedeniyle işlem iptal edildi.",
+        )
+
+
+@contextmanager
+def device_write_lock(device: Device, detail: str = "Cihazda başka bir işlem yürütülüyor.", ttl_seconds: int = 120):
+    store = get_state_store()
+    lock_key = f"device:{device.id}"
+    if not store.acquire_lock(lock_key, ttl_seconds=ttl_seconds):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+    try:
+        yield
+    finally:
+        store.release_lock(lock_key)
+
+
+def _check_vlan_guard(user: User, driver, vlan_id: int | None) -> str | None:
+    """Helpdesk may only move ports into existing, non-reserved, non-management VLANs."""
+    if vlan_id is None or user.role != Role.HELPDESK.value:
+        return None
+    if vlan_id in _RESERVED_VLANS:
+        return f"VLAN {vlan_id} rezerve/sistem VLAN'ıdır; Helpdesk bu VLAN'a port atayamaz."
+    _, vlans = driver.get_ports_and_vlans()
+    found = next((v for v in vlans if v.vlan_id == vlan_id), None)
+    if found is None:
+        return f"VLAN {vlan_id} cihazda tanımlı değil; Helpdesk yalnızca mevcut VLAN'ları atayabilir."
+    if _MGMT_VLAN_NAME_RE.search(found.name or ""):
+        return f"VLAN {vlan_id} ({found.name}) yönetim VLAN'ıdır; Helpdesk bu VLAN'a port atayamaz."
+    return None
 
 
 def _protected_map(db: Session, device_id: int) -> dict[str, ProtectedPort]:
@@ -225,7 +306,7 @@ def preview_port_change(
 
     prot_lookup = _protected_map(db, device.id)
     prot = prot_lookup.get(port.name) or prot_lookup.get(port.short_name)
-    blocked_reason = _check_port_guard(user, port, prot)
+    blocked_reason = _check_port_guard(user, port, prot) or _check_vlan_guard(user, driver, payload.vlan_id)
 
     sec_cfg = get_security_settings(db)
     cmds, before, after, changes = _build_port_commands(port, payload, auto_save=sec_cfg.auto_write_memory)
@@ -252,6 +333,22 @@ def apply_port_change(
     user: User,
     client_ip: str,
 ) -> PortActionResult:
+    # Lock is taken before the port/guard read so the guard decision cannot go stale
+    with device_write_lock(
+        device,
+        f"{device.hostname} üzerinde başka bir işlem devam ediyor. Lütfen birkaç saniye sonra tekrar deneyin.",
+    ):
+        return _apply_port_change_locked(db, device, port_name, payload, user, client_ip)
+
+
+def _apply_port_change_locked(
+    db: Session,
+    device: Device,
+    port_name: str,
+    payload: PortChangeRequest,
+    user: User,
+    client_ip: str,
+) -> PortActionResult:
     driver = get_driver_for_device(device)
     ports = driver.get_ports()
     port = next((p for p in ports if p.name == port_name or p.short_name == port_name), None)
@@ -260,7 +357,7 @@ def apply_port_change(
 
     prot_lookup = _protected_map(db, device.id)
     prot = prot_lookup.get(port.name) or prot_lookup.get(port.short_name)
-    blocked_reason = _check_port_guard(user, port, prot)
+    blocked_reason = _check_port_guard(user, port, prot) or _check_vlan_guard(user, driver, payload.vlan_id)
 
     if blocked_reason:
         log_audit(
@@ -291,96 +388,91 @@ def apply_port_change(
             port=_to_port_out(port, prot_lookup),
         )
 
-    store = get_state_store()
-    lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"{device.hostname} üzerinde başka bir işlem devam ediyor. Lütfen birkaç saniye sonra tekrar deneyin.",
-        )
+    # Automatic pre-change snapshot for rollback/diff traceability (fail-closed)
+    take_pre_change_snapshot(
+        db,
+        device,
+        username=user.username,
+        user_id=user.id,
+        role=user.role,
+        client_ip=client_ip,
+        note=f"{port.short_name} değişikliği öncesi otomatik snapshot",
+    )
 
-    try:
-        # Automatic pre-change snapshot for rollback/diff traceability
-        if get_backup_settings(db).pre_change_snapshot:
-            try:
-                create_device_backup(
-                    db,
-                    device,
-                    created_by=user.username,
-                    trigger_type="pre_change",
-                    note=f"{port.short_name} değişikliği öncesi otomatik snapshot",
-                    user_id=user.id,
-                    role=user.role,
-                    ip_address=client_ip,
-                )
-            except Exception:
-                pass
+    config_cmds = [c for c in cmds if c not in ("end", "write memory")]
+    clean_desc = _sanitize_description(payload.description) if payload.description is not None else None
+    exec_res = driver.apply_port_commands(
+        port.name,
+        config_cmds,
+        description=clean_desc,
+        vlan_id=payload.vlan_id,
+        admin_state=payload.admin_state,
+    )
 
-        config_cmds = [c for c in cmds if c not in ("end", "write memory")]
-        clean_desc = _sanitize_description(payload.description) if payload.description is not None else None
-        exec_res = driver.apply_port_commands(
-            port.name,
-            config_cmds,
-            description=clean_desc,
-            vlan_id=payload.vlan_id,
-            admin_state=payload.admin_state,
-        )
+    full_output = exec_res.output
+    saved = False
+    total_ms = exec_res.duration_ms
+    if exec_res.success and will_save:
+        save_res = driver.save_config()
+        saved = save_res.success
+        full_output = f"{full_output}\n\n{save_res.output}"
+        total_ms += save_res.duration_ms
 
-        full_output = exec_res.output
-        saved = False
-        total_ms = exec_res.duration_ms
-        if exec_res.success and will_save:
-            save_res = driver.save_config()
-            saved = save_res.success
-            full_output = f"{full_output}\n\n{save_res.output}"
-            total_ms += save_res.duration_ms
+    log_command(
+        db,
+        user_id=user.id,
+        username=user.username,
+        device_id=device.id,
+        device_hostname=device.hostname,
+        commands=cmds,
+        output=full_output,
+        dry_run=False,
+        success=exec_res.success,
+        duration_ms=total_ms,
+    )
 
-        log_command(
-            db,
-            user_id=user.id,
-            username=user.username,
-            device_id=device.id,
-            device_hostname=device.hostname,
-            commands=cmds,
-            output=full_output,
-            dry_run=False,
-            success=exec_res.success,
-            duration_ms=total_ms,
-        )
+    summary = f"{port.short_name}: " + ", ".join(changes)
+    log_audit(
+        db,
+        user_id=user.id,
+        username=user.username,
+        role=user.role,
+        ip_address=client_ip,
+        device_id=device.id,
+        device_hostname=device.hostname,
+        action="port_update",
+        target=port.short_name,
+        before_state=before,
+        after_state=after,
+        summary=summary,
+        status="success" if exec_res.success else "failed",
+    )
 
-        summary = f"{port.short_name}: " + ", ".join(changes)
-        log_audit(
-            db,
-            user_id=user.id,
-            username=user.username,
-            role=user.role,
-            ip_address=client_ip,
-            device_id=device.id,
-            device_hostname=device.hostname,
-            action="port_update",
-            target=port.short_name,
-            before_state=before,
-            after_state=after,
-            summary=summary,
-            status="success" if exec_res.success else "failed",
-        )
-
-        updated_ports = driver.get_ports()
-        invalidate_device_ports_cache(device.id)
-        updated_port = next((p for p in updated_ports if p.name == port.name), port)
-        return PortActionResult(
-            success=exec_res.success,
-            message="Port konfigürasyonu başarıyla uygulandı." if exec_res.success else "Komut uygulanırken hata oluştu.",
-            commands=cmds,
-            output=full_output,
-            saved_config=saved,
-            port=_to_port_out(updated_port, prot_lookup),
-        )
-    finally:
-        store.release_lock(lock_key)
+    updated_ports = driver.get_ports()
+    invalidate_device_ports_cache(device.id)
+    updated_port = next((p for p in updated_ports if p.name == port.name), port)
+    return PortActionResult(
+        success=exec_res.success,
+        message="Port konfigürasyonu başarıyla uygulandı." if exec_res.success else "Komut uygulanırken hata oluştu.",
+        commands=cmds,
+        output=full_output,
+        saved_config=saved,
+        port=_to_port_out(updated_port, prot_lookup),
+    )
 
 
 def reset_port_poe(
+    db: Session,
+    device: Device,
+    port_name: str,
+    user: User,
+    client_ip: str,
+) -> PortActionResult:
+    with device_write_lock(device):
+        return _reset_port_poe_locked(db, device, port_name, user, client_ip)
+
+
+def _reset_port_poe_locked(
     db: Session,
     device: Device,
     port_name: str,
@@ -412,47 +504,49 @@ def reset_port_poe(
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=blocked_reason)
 
-    store = get_state_store()
-    lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cihazda başka bir işlem yürütülüyor.")
+    take_pre_change_snapshot(
+        db,
+        device,
+        username=user.username,
+        user_id=user.id,
+        role=user.role,
+        client_ip=client_ip,
+        note=f"{port.short_name} PoE reset öncesi otomatik snapshot",
+    )
 
-    try:
-        res = driver.reset_poe(port.name)
-        log_command(
-            db,
-            user_id=user.id,
-            username=user.username,
-            device_id=device.id,
-            device_hostname=device.hostname,
-            commands=res.commands,
-            output=res.output,
-            success=res.success,
-            duration_ms=res.duration_ms,
-        )
-        log_audit(
-            db,
-            user_id=user.id,
-            username=user.username,
-            role=user.role,
-            ip_address=client_ip,
-            device_id=device.id,
-            device_hostname=device.hostname,
-            action="poe_reset",
-            target=port.short_name,
-            summary=f"{port.short_name} PoE güç döngüsü (power inline never -> auto) uygulandı.",
-            status="success" if res.success else "failed",
-        )
-        updated_ports = driver.get_ports()
-        invalidate_device_ports_cache(device.id)
-        updated_port = next((p for p in updated_ports if p.name == port.name), port)
-        return PortActionResult(
-            success=res.success,
-            message="PoE başarıyla resetlendi." if res.success else res.output,
-            commands=res.commands,
-            output=res.output,
-            saved_config=False,
-            port=_to_port_out(updated_port, prot_lookup),
-        )
-    finally:
-        store.release_lock(lock_key)
+    res = driver.reset_poe(port.name)
+    log_command(
+        db,
+        user_id=user.id,
+        username=user.username,
+        device_id=device.id,
+        device_hostname=device.hostname,
+        commands=res.commands,
+        output=res.output,
+        success=res.success,
+        duration_ms=res.duration_ms,
+    )
+    log_audit(
+        db,
+        user_id=user.id,
+        username=user.username,
+        role=user.role,
+        ip_address=client_ip,
+        device_id=device.id,
+        device_hostname=device.hostname,
+        action="poe_reset",
+        target=port.short_name,
+        summary=f"{port.short_name} PoE güç döngüsü (power inline never -> auto) uygulandı.",
+        status="success" if res.success else "failed",
+    )
+    updated_ports = driver.get_ports()
+    invalidate_device_ports_cache(device.id)
+    updated_port = next((p for p in updated_ports if p.name == port.name), port)
+    return PortActionResult(
+        success=res.success,
+        message="PoE başarıyla resetlendi." if res.success else res.output,
+        commands=res.commands,
+        output=res.output,
+        saved_config=False,
+        port=_to_port_out(updated_port, prot_lookup),
+    )

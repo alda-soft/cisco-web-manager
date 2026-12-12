@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import ipaddress
 import re
 from typing import Any
 
@@ -7,7 +8,8 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_client_ip, require_permission
-from app.core.rbac import Permission
+from app.core.rbac import Permission, has_permission
+from app.core.security import mask_cisco_config
 from app.core.store import get_state_store
 from app.database import SessionLocal, get_db
 from app.drivers.factory import get_driver_for_device
@@ -20,82 +22,125 @@ from app.schemas.bulk import (
     BulkJobOut,
     BulkOperationRequest,
 )
-from app.services.backup_service import create_device_backup
+from app.services.cli_policy import evaluate_config_commands
+from app.services.command_safety import (
+    UnsafeCommandError,
+    assert_safe_line,
+    assert_safe_lines,
+    assert_safe_token,
+)
 from app.services.logging_service import log_audit, log_command
-from app.services.scope_service import assert_device_access
-from app.services.settings_service import get_backup_settings
+from app.services.port_service import take_pre_change_snapshot
+from app.services.scope_service import assert_device_access, get_allowed_device_ids
 
 router = APIRouter(prefix="/api/bulk", tags=["Bulk Operations Engine"])
 
-_DANGEROUS_PATTERNS = [
-    re.compile(r"\breload\b", re.IGNORECASE),
-    re.compile(r"\berase\b", re.IGNORECASE),
-    re.compile(r"\bformat\b", re.IGNORECASE),
-    re.compile(r"\bdelete\s+flash", re.IGNORECASE),
-    re.compile(r"\bwrite\s+erase\b", re.IGNORECASE),
-    re.compile(r"\bno\s+ip\s+route\s+0\.0\.0\.0\b", re.IGNORECASE),
-]
+_HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+_TRAP_LEVELS = {
+    "emergencies", "alerts", "critical", "errors", "warnings", "notifications", "informational", "debugging",
+    "0", "1", "2", "3", "4", "5", "6", "7",
+}
+MAX_CUSTOM_LINES = 200
 
 
-def _check_dangerous(commands: list[str]) -> str | None:
-    for cmd in commands:
-        for pat in _DANGEROUS_PATTERNS:
-            if pat.search(cmd):
-                return f"Güvenlik engeli: Tehlikeli CLI komutu toplu işlemde yasaktır ('{cmd}')."
-    return None
+def _bad(detail: str) -> HTTPException:
+    return HTTPException(status_code=400, detail=detail)
+
+
+def _host_param(params: dict[str, Any], key: str, label: str, *, required: bool) -> str:
+    val = str(params.get(key) or "").strip()
+    if not val:
+        if required:
+            raise _bad(f"{label} zorunludur.")
+        return ""
+    try:
+        return str(ipaddress.ip_address(val))
+    except ValueError:
+        pass
+    if len(val) > 253 or not _HOST_RE.fullmatch(val):
+        raise _bad(f"Geçersiz {label}: geçerli bir IP adresi veya ana makine adı giriniz.")
+    return val
+
+
+def _line_param(value: Any, label: str) -> str:
+    val = str(value or "").strip()
+    try:
+        return assert_safe_line(val)
+    except UnsafeCommandError as exc:
+        raise _bad(f"Geçersiz {label}: {exc}")
+
+
+def assert_safe_lines_or_400(cmds: list[str]) -> None:
+    try:
+        assert_safe_lines(cmds)
+    except UnsafeCommandError as exc:
+        raise _bad(f"Geçersiz komut satırı: {exc}")
 
 
 def _build_bulk_commands(template_type: str, params: dict[str, Any]) -> tuple[str, list[str]]:
     if template_type == "create_vlan":
-        vid = int(params.get("vlan_id") or 0)
+        try:
+            vid = int(params.get("vlan_id") or 0)
+        except (TypeError, ValueError):
+            raise _bad("Geçerli bir VLAN ID giriniz (2–4094, sistem VLAN'ları hariç).")
         name = str(params.get("name") or "").strip().replace(" ", "_")
         if vid < 2 or vid > 4094 or vid in (1002, 1003, 1004, 1005):
             raise HTTPException(status_code=400, detail="Geçerli bir VLAN ID giriniz (2–4094, sistem VLAN'ları hariç).")
-        if not name or not re.match(r"^[A-Za-z0-9_\-\.]+$", name):
+        if not name or len(name) > 32 or not re.fullmatch(r"[A-Za-z0-9_\-\.]+", name):
             raise HTTPException(status_code=400, detail="Geçerli bir VLAN adı giriniz (harf/rakam/_/-).")
         return f"Toplu VLAN Oluşturma: VLAN {vid} ({name})", [f"vlan {vid}", f"name {name}", "exit"]
 
     if template_type == "set_ntp":
-        primary = str(params.get("primary_ip") or "").strip()
-        secondary = str(params.get("secondary_ip") or "").strip()
-        if not primary:
-            raise HTTPException(status_code=400, detail="Birincil NTP sunucu IP adresi zorunludur.")
+        primary = _host_param(params, "primary_ip", "Birincil NTP sunucu adresi", required=True)
+        secondary = _host_param(params, "secondary_ip", "İkincil NTP sunucu adresi", required=False)
         cmds = [f"ntp server {primary} prefer"]
         if secondary:
             cmds.append(f"ntp server {secondary}")
         return f"NTP Sunucu Güncelleme ({primary})", cmds
 
     if template_type == "set_syslog":
-        host = str(params.get("syslog_ip") or "").strip()
-        trap = str(params.get("trap_level") or "informational").strip()
-        if not host:
-            raise HTTPException(status_code=400, detail="Syslog sunucu IP adresi zorunludur.")
+        host = _host_param(params, "syslog_ip", "Syslog sunucu adresi", required=True)
+        trap = str(params.get("trap_level") or "informational").strip().lower()
+        if trap not in _TRAP_LEVELS:
+            raise _bad("Geçersiz trap seviyesi (örn. informational, warnings, errors).")
         return (
             f"Syslog Sunucu Ayarı ({host})",
             [f"logging host {host}", f"logging trap {trap}", "service timestamps log datetime msec"],
         )
 
     if template_type == "set_banner":
-        banner_text = str(params.get("banner_text") or "").strip()
-        if not banner_text:
-            raise HTTPException(status_code=400, detail="Banner metni boş olamaz.")
-        safe_banner = banner_text.replace("^", "").replace("\r", "")
-        return "Kurumsal MOTD Banner Güncelleme", [f"banner motd ^C {safe_banner} ^C"]
+        raw_banner = str(params.get("banner_text") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not raw_banner:
+            raise _bad("Banner metni boş olamaz.")
+        if "^" in raw_banner:
+            raise _bad("Banner metni '^' (sınırlayıcı) karakterini içeremez.")
+        banner_lines = [_line_param(ln, "banner satırı") for ln in raw_banner.split("\n")]
+        if len(banner_lines) == 1:
+            cmds = [f"banner motd ^C {banner_lines[0]} ^C"]
+        else:
+            cmds = [f"banner motd ^C {banner_lines[0]}", *banner_lines[1:-1], f"{banner_lines[-1]} ^C"]
+        assert_safe_lines_or_400(cmds)
+        return "Kurumsal MOTD Banner Güncelleme", cmds
 
     if template_type == "set_snmp":
         community = str(params.get("community") or "").strip()
         access = str(params.get("access") or "RO").upper()
         location = str(params.get("location") or "").strip()
         contact = str(params.get("contact") or "").strip()
-        cmds: list[str] = []
+        cmds = []
         if community:
+            try:
+                assert_safe_token(community, max_length=32)
+            except UnsafeCommandError as exc:
+                raise _bad(f"Geçersiz SNMP community: {exc}")
             cmds.append(f"snmp-server community {community} {'RW' if access == 'RW' else 'RO'}")
         if location:
-            cmds.append(f"snmp-server location {location}")
+            cmds.append(f"snmp-server location {_line_param(location, 'SNMP location')}")
         if contact:
-            cmds.append(f"snmp-server contact {contact}")
+            cmds.append(f"snmp-server contact {_line_param(contact, 'SNMP contact')}")
         if not cmds:
-            raise HTTPException(status_code=400, detail="En az bir SNMP parametresi giriniz.")
+            raise _bad("En az bir SNMP parametresi giriniz.")
+        assert_safe_lines_or_400(cmds)
         return "SNMP Yapılandırması Güncelleme", cmds
 
     # custom_config
@@ -103,6 +148,8 @@ def _build_bulk_commands(template_type: str, params: dict[str, Any]) -> tuple[st
     lines = [ln.strip() for ln in raw_cmds.splitlines() if ln.strip()]
     if not lines:
         raise HTTPException(status_code=400, detail="En az bir CLI konfigürasyon satırı giriniz.")
+    if len(lines) > MAX_CUSTOM_LINES:
+        raise _bad(f"En fazla {MAX_CUSTOM_LINES} komut satırı girilebilir.")
     return f"Özel Konfigürasyon ({len(lines)} komut)", lines
 
 
@@ -115,7 +162,7 @@ def bulk_dry_run(
     for did in payload.device_ids:
         assert_device_access(db, current_user, did)
     title, cmds = _build_bulk_commands(payload.template_type, payload.params)
-    danger = _check_dangerous(cmds)
+    danger = evaluate_config_commands(cmds)
 
     devices = db.scalars(
         select(Device).where(Device.id.in_(payload.device_ids)).order_by(Device.hostname)
@@ -158,6 +205,10 @@ def _execute_on_single_device(
     store = get_state_store()
     lock_key = f"device:{device_id}"
     try:
+        # Re-evaluate at execution time with the same policy as the CLI endpoint
+        danger = evaluate_config_commands(commands)
+        if danger:
+            return {"device_id": device_id, "hostname": f"#{device_id}", "ip": "", "status": "failed", "output": danger, "duration_ms": 0}
         device = db.scalar(
             select(Device).options(joinedload(Device.credential_profile)).where(Device.id == device_id)
         )
@@ -174,7 +225,7 @@ def _execute_on_single_device(
                 "duration_ms": 0,
             }
 
-        if not store.acquire_lock(lock_key, ttl_seconds=45):
+        if not store.acquire_lock(lock_key, ttl_seconds=120):
             return {
                 "device_id": device.id,
                 "hostname": device.hostname,
@@ -185,20 +236,25 @@ def _execute_on_single_device(
             }
 
         try:
-            if get_backup_settings(db).pre_change_snapshot:
-                try:
-                    create_device_backup(
-                        db,
-                        device,
-                        created_by=username,
-                        trigger_type="pre_change",
-                        note=f"Toplu işlem öncesi: {title}",
-                        user_id=user_id,
-                        role=role,
-                        ip_address=client_ip,
-                    )
-                except Exception:
-                    pass
+            try:
+                take_pre_change_snapshot(
+                    db,
+                    device,
+                    username=username,
+                    user_id=user_id,
+                    role=role,
+                    client_ip=client_ip,
+                    note=f"Toplu işlem öncesi: {title}",
+                )
+            except HTTPException as exc:
+                return {
+                    "device_id": device.id,
+                    "hostname": device.hostname,
+                    "ip": device.ip_address,
+                    "status": "failed",
+                    "output": str(exc.detail),
+                    "duration_ms": 0,
+                }
 
             driver = get_driver_for_device(device)
             res = driver.execute_config_commands(commands)
@@ -253,7 +309,7 @@ def execute_bulk_operation(
     db: Session = Depends(get_db),
 ):
     title, cmds = _build_bulk_commands(payload.template_type, payload.params)
-    danger = _check_dangerous(cmds)
+    danger = evaluate_config_commands(cmds)
     if danger:
         raise HTTPException(status_code=400, detail=danger)
 
@@ -335,10 +391,25 @@ def execute_bulk_operation(
 
 @router.get("/jobs", response_model=list[BulkJobOut])
 def list_bulk_jobs(
-    _: User = Depends(require_permission(Permission.RUN_BULK_OPERATIONS)),
+    current_user: User = Depends(require_permission(Permission.RUN_BULK_OPERATIONS)),
     db: Session = Depends(get_db),
 ):
     jobs = db.scalars(
-        select(BulkJob).options(joinedload(BulkJob.items)).order_by(desc(BulkJob.created_at)).limit(30)
+        select(BulkJob).options(joinedload(BulkJob.items)).order_by(desc(BulkJob.created_at)).limit(200)
     ).unique().all()
-    return jobs
+    allowed = get_allowed_device_ids(db, current_user)
+    if allowed is not None:
+        # Own jobs, or jobs whose items are all within the viewer's allowed devices
+        jobs = [
+            j
+            for j in jobs
+            if j.created_by == current_user.username
+            or (j.items and all(it.device_id is not None and it.device_id in allowed for it in j.items))
+        ]
+    out = [BulkJobOut.model_validate(j) for j in list(jobs)[:30]]
+    if not has_permission(current_user.role, Permission.VIEW_UNMASKED_CONFIG):
+        for j in out:
+            j.commands_text = mask_cisco_config(j.commands_text)
+            for it in j.items:
+                it.output = mask_cisco_config(it.output)
+    return out

@@ -12,10 +12,9 @@ from app.database import get_db
 from app.drivers.factory import get_driver_for_device
 from app.models.device import Device
 from app.models.user import User
-from app.services.backup_service import create_device_backup
 from app.services.logging_service import log_audit, log_command
-from app.services.port_service import invalidate_device_ports_cache
-from app.services.settings_service import get_backup_settings, get_security_settings
+from app.services.port_service import invalidate_device_ports_cache, take_pre_change_snapshot
+from app.services.settings_service import get_security_settings
 
 router = APIRouter(
     prefix="/api/devices/{device_id}/vlans",
@@ -102,25 +101,19 @@ def create_or_update_vlan(
 
     store = get_state_store()
     lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
         raise HTTPException(status_code=409, detail="Cihazda başka bir işlem devam ediyor.")
 
     try:
-        # Optional pre-change config snapshot
-        if get_backup_settings(db).pre_change_snapshot:
-            try:
-                create_device_backup(
-                    db,
-                    device,
-                    created_by=current_user.username,
-                    trigger_type="pre_change",
-                    note=f"VLAN {payload.vlan_id} değişikliği öncesi otomatik yedek",
-                    user_id=current_user.id,
-                    role=current_user.role,
-                    ip_address=get_client_ip(request),
-                )
-            except Exception:
-                pass
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=current_user.username,
+            user_id=current_user.id,
+            role=current_user.role,
+            client_ip=get_client_ip(request),
+            note=f"VLAN {payload.vlan_id} değişikliği öncesi otomatik yedek",
+        )
 
         driver = get_driver_for_device(device)
         res = driver.create_vlan(payload.vlan_id, clean_name)
@@ -188,24 +181,19 @@ def delete_vlan(
 
     store = get_state_store()
     lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
         raise HTTPException(status_code=409, detail="Cihazda başka bir işlem devam ediyor.")
 
     try:
-        if get_backup_settings(db).pre_change_snapshot:
-            try:
-                create_device_backup(
-                    db,
-                    device,
-                    created_by=current_user.username,
-                    trigger_type="pre_change",
-                    note=f"VLAN {vlan_id} silme öncesi otomatik yedek",
-                    user_id=current_user.id,
-                    role=current_user.role,
-                    ip_address=get_client_ip(request),
-                )
-            except Exception:
-                pass
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=current_user.username,
+            user_id=current_user.id,
+            role=current_user.role,
+            client_ip=get_client_ip(request),
+            note=f"VLAN {vlan_id} silme öncesi otomatik yedek",
+        )
 
         res = driver.delete_vlan(vlan_id)
         invalidate_device_ports_cache(device.id)

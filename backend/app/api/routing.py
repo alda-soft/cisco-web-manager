@@ -2,7 +2,7 @@ import ipaddress
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
@@ -13,9 +13,9 @@ from app.database import get_db
 from app.drivers.factory import get_driver_for_device
 from app.models.device import Device
 from app.models.user import User
-from app.services.backup_service import create_device_backup
 from app.services.logging_service import log_audit, log_command
-from app.services.settings_service import get_backup_settings, get_security_settings
+from app.services.port_service import take_pre_change_snapshot
+from app.services.settings_service import get_security_settings
 
 router = APIRouter(
     prefix="/api/devices/{device_id}/routing",
@@ -23,7 +23,12 @@ router = APIRouter(
     dependencies=[Depends(require_device_access)],
 )
 
-_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_\-\.]*$")
+_SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_\-\.]*")
+_AREA_RE = re.compile(r"\d{1,10}|\d{1,3}(\.\d{1,3}){3}")
+_DEFAULT_ROUTE_BLOCK = (
+    "Varsayılan rota (0.0.0.0/0) bu API üzerinden eklenemez veya silinemez "
+    "(varsayılan rota kilidi). Gerekirse cihaz konsolundan değiştirin."
+)
 
 
 class RouteOut(BaseModel):
@@ -75,6 +80,18 @@ class OspfNetworkRequest(BaseModel):
     area: str = Field(default="0", max_length=32)
     save_config: bool | None = None
 
+    @field_validator("area")
+    @classmethod
+    def _area_is_safe(cls, v: str) -> str:
+        v = v.strip()
+        if not _AREA_RE.fullmatch(v):
+            raise ValueError("OSPF area yalnızca rakam (örn. 0) veya noktalı IPv4 biçimi (örn. 0.0.0.0) olabilir.")
+        if v.isdigit() and int(v) > 4294967295:
+            raise ValueError("OSPF area numarası çok büyük.")
+        if "." in v and any(int(o) > 255 for o in v.split(".")):
+            raise ValueError("OSPF area noktalı biçimi geçersiz.")
+        return v
+
 
 class RoutingDryRunResponse(BaseModel):
     allowed: bool
@@ -109,6 +126,19 @@ def _validate_netmask(dest: str, mask: str) -> tuple[str, str]:
     return d, m
 
 
+def _is_default_route(dest: str, mask: str) -> bool:
+    """True when the parsed destination/mask describes 0.0.0.0/0 (any notation, any VRF)."""
+    try:
+        return ipaddress.IPv4Network(f"{dest}/{mask}", strict=False).prefixlen == 0
+    except Exception:
+        return False
+
+
+def _assert_not_default_route(dest: str, mask: str) -> None:
+    if _is_default_route(dest, mask):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_DEFAULT_ROUTE_BLOCK)
+
+
 @router.get("", response_model=RoutingOverviewResponse)
 def get_routing_overview(
     device_id: int,
@@ -138,7 +168,7 @@ def dry_run_static_route(
     dest, mask = _validate_netmask(payload.destination, payload.mask)
     nh = _validate_ipv4(payload.next_hop, "Next-Hop")
     clean_name = payload.name.strip().replace(" ", "_")
-    if not _SAFE_NAME_RE.match(clean_name):
+    if not _SAFE_NAME_RE.fullmatch(clean_name):
         raise HTTPException(status_code=400, detail="Rota adı sadece harf, rakam, _, - ve . içerebilir.")
 
     cmd = f"ip route {dest} {mask} {nh}"
@@ -149,13 +179,10 @@ def dry_run_static_route(
 
     will_save = get_security_settings(db).auto_write_memory if payload.save_config is None else payload.save_config
     cmds = [cmd, "end"] + (["write memory"] if will_save else [])
-    warning = (
-        "Varsayılan rota (0.0.0.0/0) güncelleniyor — yanlış next-hop cihaza erişimi kesebilir!"
-        if dest == "0.0.0.0" and mask == "0.0.0.0"
-        else None
-    )
+    is_default = _is_default_route(dest, mask)
+    warning = _DEFAULT_ROUTE_BLOCK if is_default else None
     return RoutingDryRunResponse(
-        allowed=True,
+        allowed=not is_default,
         warning=warning,
         commands=cmds,
         summary=f"Static Route: {dest} {mask} -> {nh} (AD {payload.admin_distance})",
@@ -174,29 +201,25 @@ def add_static_route(
     dest, mask = _validate_netmask(payload.destination, payload.mask)
     nh = _validate_ipv4(payload.next_hop, "Next-Hop")
     clean_name = payload.name.strip().replace(" ", "_")
-    if not _SAFE_NAME_RE.match(clean_name):
+    if not _SAFE_NAME_RE.fullmatch(clean_name):
         raise HTTPException(status_code=400, detail="Geçersiz rota adı.")
+    _assert_not_default_route(dest, mask)
 
     store = get_state_store()
     lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
         raise HTTPException(status_code=409, detail="Cihaz üzerinde başka bir işlem devam ediyor.")
 
     try:
-        if get_backup_settings(db).pre_change_snapshot:
-            try:
-                create_device_backup(
-                    db,
-                    device,
-                    created_by=current_user.username,
-                    trigger_type="pre_change",
-                    note=f"Static Route ({dest}/{mask}) öncesi otomatik snapshot",
-                    user_id=current_user.id,
-                    role=current_user.role,
-                    ip_address=get_client_ip(request),
-                )
-            except Exception:
-                pass
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=current_user.username,
+            user_id=current_user.id,
+            role=current_user.role,
+            client_ip=get_client_ip(request),
+            note=f"Static Route ({dest}/{mask}) öncesi otomatik snapshot",
+        )
 
         driver = get_driver_for_device(device)
         res = driver.add_static_route(dest, mask, nh, payload.admin_distance, clean_name)
@@ -249,27 +272,23 @@ def remove_static_route(
     device = _load_device(db, device_id)
     dest, mask = _validate_netmask(payload.destination, payload.mask)
     nh = _validate_ipv4(payload.next_hop, "Next-Hop")
+    _assert_not_default_route(dest, mask)
 
     store = get_state_store()
     lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
         raise HTTPException(status_code=409, detail="Cihaz üzerinde başka bir işlem devam ediyor.")
 
     try:
-        if get_backup_settings(db).pre_change_snapshot:
-            try:
-                create_device_backup(
-                    db,
-                    device,
-                    created_by=current_user.username,
-                    trigger_type="pre_change",
-                    note=f"Static Route silme ({dest}) öncesi otomatik snapshot",
-                    user_id=current_user.id,
-                    role=current_user.role,
-                    ip_address=get_client_ip(request),
-                )
-            except Exception:
-                pass
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=current_user.username,
+            user_id=current_user.id,
+            role=current_user.role,
+            client_ip=get_client_ip(request),
+            note=f"Static Route silme ({dest}) öncesi otomatik snapshot",
+        )
 
         driver = get_driver_for_device(device)
         res = driver.delete_static_route(dest, mask, nh)
@@ -348,10 +367,19 @@ def add_ospf_network(
 
     store = get_state_store()
     lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
         raise HTTPException(status_code=409, detail="Cihaz üzerinde başka bir işlem devam ediyor.")
 
     try:
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=current_user.username,
+            user_id=current_user.id,
+            role=current_user.role,
+            client_ip=get_client_ip(request),
+            note=f"OSPF ağı ({net} area {area}) ekleme öncesi otomatik snapshot",
+        )
         driver = get_driver_for_device(device)
         res = driver.add_ospf_network(payload.process_id, net, wc, area)
         will_save = get_security_settings(db).auto_write_memory if payload.save_config is None else payload.save_config
@@ -405,38 +433,55 @@ def remove_ospf_network(
     wc = _validate_ipv4(payload.wildcard, "Wildcard Mask")
     area = payload.area.strip()
 
-    driver = get_driver_for_device(device)
-    res = driver.delete_ospf_network(payload.process_id, net, wc, area)
-    cmds = list(res.commands)
-    output = res.output
-    if res.success and get_security_settings(db).auto_write_memory:
-        sres = driver.save_config()
-        cmds.append("write memory")
-        output = f"{output}\n\n{sres.output}"
+    store = get_state_store()
+    lock_key = f"device:{device.id}"
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
+        raise HTTPException(status_code=409, detail="Cihaz üzerinde başka bir işlem devam ediyor.")
 
-    log_command(
-        db,
-        user_id=current_user.id,
-        username=current_user.username,
-        device_id=device.id,
-        device_hostname=device.hostname,
-        commands=cmds,
-        output=output,
-        success=res.success,
-        duration_ms=res.duration_ms,
-    )
-    log_audit(
-        db,
-        user_id=current_user.id,
-        username=current_user.username,
-        role=current_user.role,
-        ip_address=get_client_ip(request),
-        device_id=device.id,
-        device_hostname=device.hostname,
-        action="ospf_network_delete",
-        target=f"OSPF {payload.process_id}",
-        before_state={"network": net, "wildcard": wc, "area": area},
-        summary=f"OSPF ağı kaldırıldı: {net} {wc} area {area}",
-        status="success" if res.success else "failed",
-    )
-    return {"success": res.success, "message": f"OSPF ağı ({net} area {area}) kaldırıldı.", "output": output}
+    try:
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=current_user.username,
+            user_id=current_user.id,
+            role=current_user.role,
+            client_ip=get_client_ip(request),
+            note=f"OSPF ağı ({net} area {area}) silme öncesi otomatik snapshot",
+        )
+        driver = get_driver_for_device(device)
+        res = driver.delete_ospf_network(payload.process_id, net, wc, area)
+        cmds = list(res.commands)
+        output = res.output
+        if res.success and get_security_settings(db).auto_write_memory:
+            sres = driver.save_config()
+            cmds.append("write memory")
+            output = f"{output}\n\n{sres.output}"
+
+        log_command(
+            db,
+            user_id=current_user.id,
+            username=current_user.username,
+            device_id=device.id,
+            device_hostname=device.hostname,
+            commands=cmds,
+            output=output,
+            success=res.success,
+            duration_ms=res.duration_ms,
+        )
+        log_audit(
+            db,
+            user_id=current_user.id,
+            username=current_user.username,
+            role=current_user.role,
+            ip_address=get_client_ip(request),
+            device_id=device.id,
+            device_hostname=device.hostname,
+            action="ospf_network_delete",
+            target=f"OSPF {payload.process_id}",
+            before_state={"network": net, "wildcard": wc, "area": area},
+            summary=f"OSPF ağı kaldırıldı: {net} {wc} area {area}",
+            status="success" if res.success else "failed",
+        )
+        return {"success": res.success, "message": f"OSPF ağı ({net} area {area}) kaldırıldı.", "output": output}
+    finally:
+        store.release_lock(lock_key)
