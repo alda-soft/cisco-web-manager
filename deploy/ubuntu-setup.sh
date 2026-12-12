@@ -113,12 +113,14 @@ EOF
   echo " ================================================================"
 else
   echo " -> Mevcut .env dosyası bulundu, üzerine yazılmadı."
-  # Eski kurulumlar: REDIS_PASSWORD yoksa mevcut değerlere dokunmadan sona eklenir
-  if ! grep -q '^REDIS_PASSWORD=' "$APP_DIR/.env"; then
+  # Eski kurulumlar: REDIS_PASSWORD yok / boş / yer tutucu ise (>=32 hex karakter değilse; URL'ye gömüldüğü için
+  # yalnızca hex kabul edilir) satır silinip yeniden üretilir; diğer değerlere dokunulmaz.
+  if ! grep -Eq '^REDIS_PASSWORD=[0-9A-Fa-f]{32,}[[:space:]]*$' "$APP_DIR/.env"; then
     REDIS_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-    [[ -n "$(tail -c1 "$APP_DIR/.env")" ]] && echo >> "$APP_DIR/.env"
+    sed -i '/^REDIS_PASSWORD=/d' "$APP_DIR/.env"
+    [[ -s "$APP_DIR/.env" && -n "$(tail -c1 "$APP_DIR/.env")" ]] && echo >> "$APP_DIR/.env"
     echo "REDIS_PASSWORD=${REDIS_PASS}" >> "$APP_DIR/.env"
-    echo " -> Mevcut .env dosyasına REDIS_PASSWORD eklendi (diğer değerler değiştirilmedi)."
+    echo " -> .env dosyasında REDIS_PASSWORD eksik/geçersizdi; yeni hex değer yazıldı (diğer değerler değiştirilmedi)."
   fi
   chmod 600 "$APP_DIR/.env"
 fi
@@ -137,7 +139,7 @@ elif [[ "${ENABLE_UFW:-}" == "yes" ]]; then
   ufw --force enable >/dev/null 2>&1 || true
   echo " -> UFW etkinleştirildi (ENABLE_UFW=yes)."
 elif [[ -t 0 ]]; then
-  read -r -p " UFW şu an kapalı. 22/80/443 izin kurallarıyla etkinleştirilsin mi? [e/H] " UFW_ANS
+  read -r -p " UFW şu an kapalı. 22/80/443 izin kurallarıyla etkinleştirilsin mi? [e/H] " UFW_ANS || UFW_ANS=""
   if [[ "$UFW_ANS" =~ ^[eEyY]$ ]]; then
     ufw --force enable >/dev/null 2>&1 || true
     echo " -> UFW etkinleştirildi."

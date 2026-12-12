@@ -12,8 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 
 # Root olmayan kullanıcı ile çalıştır
-RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin cwm \
-    && chown -R cwm:cwm /app
+# /app root'a ait ve cwm tarafından salt-okunur kalır (uygulama /app altına yazmaz).
+RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin cwm
 USER cwm
 
 EXPOSE 8000

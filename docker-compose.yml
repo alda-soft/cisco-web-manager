@@ -27,16 +27,25 @@ services:
     environment:
       TZ: Europe/Istanbul
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
-    # Parola argv yerine ortam değişkeninden okunur (REDIS_PASSWORD URL-güvenli olmalı: hex önerilir)
-    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
-    # Resmi redis imajı root olarak başlayıp redis kullanıcısına geçer
+    # Parola ne argv'de ne de compose/imaj katmanında yer alır: kabuk REDIS_PASSWORD'u bir here-document'a
+    # yazar, redis-server yapılandırmayı stdin'den okur ("-"); `exec` ile redis-server PID 1 olur (sinyaller doğru iner).
+    # REDIS_PASSWORD URL-güvenli olmalıdır: yalnızca hex (REDIS_URL içine gömülür).
+    command:
+      - sh
+      - -c
+      - |
+        exec redis-server - --appendonly yes <<EOF
+        requirepass $$REDIS_PASSWORD
+        EOF
+    # Resmi imajın entrypoint'i yalnızca $1 == redis-server iken yetki düşürür; burada $1 "sh" olduğundan
+    # doğrudan redis kullanıcısı olarak çalıştırılır (root + cap_drop ALL, /data'ya yazamazdı).
+    user: redis
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
-    cap_add: [CHOWN, SETGID, SETUID]
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -65,8 +74,15 @@ services:
       INIT_ADMIN_PASSWORD: ${INIT_ADMIN_PASSWORD:?INIT_ADMIN_PASSWORD must be set in .env}
       INIT_ADMIN_EMAIL: ${INIT_ADMIN_EMAIL:-admin@corp.local}
       SEED_DEMO_DATA: ${SEED_DEMO_DATA:-false}
+      # SSL_CERT_FILE: /etc/cwm/ca-bundle.pem   # isteğe bağlı kurumsal CA — aşağıdaki nota bakın
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
+    # İsteğe bağlı kurumsal CA (iç CA ile imzalı AD/LDAP/SMTP sunucuları için). Etkinleştirmek için
+    # aşağıdaki volumes satırlarının ve environment içindeki SSL_CERT_FILE satırının yorumunu kaldırın. ./certs/ca-bundle.pem dosyası HEM genel CA paketini
+    # (örn. Ubuntu: /etc/ssl/certs/ca-certificates.crt) HEM kurumsal CA'yı içermelidir; aksi halde
+    # SSL_CERT_FILE tüm varsayılan güven deposunun yerini alır.
+    # volumes:
+    #   - ./certs/ca-bundle.pem:/etc/cwm/ca-bundle.pem:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
       interval: 15s
