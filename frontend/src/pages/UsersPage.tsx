@@ -314,7 +314,7 @@ export const UsersPage: React.FC = () => {
               <input required value={uName} onChange={(e) => setUName(e.target.value)} placeholder="Kullanıcı Adı" className={inputCls} />
               <input required type="email" value={uEmail} onChange={(e) => setUEmail(e.target.value)} placeholder="E-posta (2FA için)" className={inputCls} />
               <input value={uFull} onChange={(e) => setUFull(e.target.value)} placeholder="Ad Soyad" className={inputCls} />
-              <input required type="password" minLength={8} value={uPass} onChange={(e) => setUPass(e.target.value)} placeholder="Şifre (en az 8 karakter)" className={inputCls} />
+              <input required type="password" minLength={10} maxLength={128} value={uPass} onChange={(e) => setUPass(e.target.value)} placeholder="Şifre (en az 10 karakter, 3 karakter sınıfı)" className={inputCls} />
               <select value={uRole} onChange={(e) => setURole(e.target.value)} className={inputCls}>
                 <option value="super_admin">Super Admin</option>
                 <option value="network_engineer">Network Engineer (L3)</option>
@@ -325,6 +325,9 @@ export const UsersPage: React.FC = () => {
                 Kullanıcı Oluştur
               </button>
             </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Şifre kuralı: en az 10 karakter; küçük harf, büyük harf, rakam ve sembol sınıflarından en az 3 tanesi.
+            </p>
             <label className="mt-3 inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
               <input type="checkbox" checked={u2fa} onChange={(e) => setU2fa(e.target.checked)} className="accent-cyan-600 dark:accent-cyan-500" />
               Bu yeni kullanıcı için E-posta 2FA aktif olsun

@@ -43,7 +43,7 @@ flowchart LR
 - Her API isteğinde Redis üzerindeki `session:<sid>` anahtarı kontrol edilir ve TTL süresi (varsayılan 30 dk) **kayan pencere (sliding window)** mantığıyla yenilenir. Kullanıcı işlem yapmazsa Redis anahtarı düşer ve oturum otomatik sonlanır.
 
 ### 2.3. Credential Vault (AES / Fernet) ve Maskeleme
-- Cisco SSH parolaları, Enable Secret'lar ve SMTP şifresi veritabanına **asla düz metin** yazılmaz; `.env` içindeki `VAULT_MASTER_KEY` kullanılarak **Fernet (AES-128-CBC + HMAC-SHA256)** ile şifrelenir.
+- Cisco SSH parolaları, Enable Secret'lar ve SMTP şifresi veritabanına **asla düz metin** yazılmaz; `.env` içindeki `VAULT_MASTER_KEY` kullanılarak **Fernet (AES-128-CBC + HMAC-SHA256)** ile şifrelenir. Config yedekleri (`config_backups`) yeni kayıtlarda `enc:v1:` önekiyle aynı anahtarla şifreli saklanır; anahtar rotasyonu için `VAULT_MASTER_KEY_OLD` kullanılır.
 - `Read-Only / Auditor` rolü `running-config`, Diff veya CLI çıktısı görüntülediğinde `mask_cisco_config()` fonksiyonu tüm `secret`, `password`, `snmp-server community`, `tacacs/radius key` satırlarını `********` ile maskeler.
 
 ---
@@ -100,7 +100,7 @@ sequenceDiagram
 
 - **Dağıtık Cihaz Kilidi (`lock:device:{id}`):** İki operatörün aynı anda aynı switch üzerinde çakışan konfigürasyon uygulamasını engeller.
 - **Otomatik Trunk Koruması:** Switch portları okunduğunda `trunk` modundaki tüm uplink portları veritabanında otomatik **Korumalı Port** olarak işaretlenir.
-- **Tehlikeli Komut Engeli:** Güvenli CLI ve Toplu İşlem motorunda `reload`, `erase`, `format`, `write erase`, `delete flash:`, `no aaa`, `crypto key zeroize` gibi yıkıcı komutlar uygulama katmanında kesin olarak bloklanır.
+- **Tehlikeli Komut Engeli:** Güvenli CLI ve Toplu İşlem motorunda `reload`, `erase`, `format`, `write erase`, `delete flash:`, `no aaa`, `crypto key zeroize` gibi yıkıcı komutlar uygulama katmanında kesin olarak bloklanır. Web CLI read modu yalnızca `show …` (isteğe bağlı tek `| include/exclude/begin/section/count` filtresi) ve `ping`/`traceroute` komutlarına izin verir. Default route (0.0.0.0/0, ::/0) Web CLI, toplu işlem ve Static Route API üzerinden eklenemez/silinemez; yalnızca cihaz konsolundan değiştirilebilir. Yeni şifreler en az 10 karakter olmalı ve küçük harf / büyük harf / rakam / sembol sınıflarından en az 3'ünü içermelidir; mevcut şifreler girişte geçerli kalır.
 
 ---
 

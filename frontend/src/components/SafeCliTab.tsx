@@ -322,6 +322,13 @@ export const SafeCliTab: React.FC<SafeCliTabProps> = ({ deviceId, hostname }) =>
             <Send className="h-3.5 w-3.5" /> {running ? 'Çalışıyor...' : 'Çalıştır'}
           </button>
         </form>
+        {mode !== 'config' && (
+          <p className="border-t border-slate-800 bg-slate-900/90 px-4 pb-2 pt-1.5 text-[11px] text-slate-400">
+            Tanılama modu kuralı: <span className="font-mono">show …</span> komutu, en fazla bir{' '}
+            <span className="font-mono">| include/exclude/begin/section/count &lt;metin&gt;</span> filtresiyle; veya tek hedefli{' '}
+            <span className="font-mono">ping</span> / <span className="font-mono">traceroute</span>.
+          </p>
+        )}
       </div>
     </div>
   );

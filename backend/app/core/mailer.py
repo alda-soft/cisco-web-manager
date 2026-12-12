@@ -1,5 +1,6 @@
 import logging
 import smtplib
+import ssl
 from email.message import EmailMessage
 from typing import Any
 
@@ -19,9 +20,12 @@ def send_otp_email(to_email: str, otp_code: str, smtp_config: dict[str, Any]) ->
     host = (smtp_config.get("host") or "").strip()
 
     if not enabled or not host:
+        if not settings.is_development:
+            logger.error("SMTP yapılandırılmamış; 2FA kodu gönderilemedi (Recipient=%s).", to_email)
+            return False, None
         logger.warning("[DEV 2FA OTP] Recipient=%s Code=%s (SMTP not configured)", to_email, otp_code)
         print(f"\n[Cisco Web Manager - 2FA OTP] {to_email} -> {otp_code} (5 dakika geçerli)\n")
-        return True, (otp_code if settings.ENVIRONMENT == "development" else None)
+        return True, otp_code
 
     port = int(smtp_config.get("port") or 587)
     username = (smtp_config.get("username") or "").strip()
@@ -43,7 +47,7 @@ def send_otp_email(to_email: str, otp_code: str, smtp_config: dict[str, Any]) ->
     try:
         with smtplib.SMTP(host, port, timeout=10) as server:
             if use_tls:
-                server.starttls()
+                server.starttls(context=ssl.create_default_context())
             if username and password:
                 server.login(username, password)
             server.send_message(msg)

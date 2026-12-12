@@ -5,6 +5,7 @@ import {
   Download,
   Edit3,
   ExternalLink,
+  KeyRound,
   Layers,
   MapPin,
   Plus,
@@ -23,6 +24,7 @@ import { DeviceModal } from '../components/DeviceModal';
 
 export const DevicesPage: React.FC = () => {
   const { hasPermission } = useAuth();
+  const canManageCredentials = hasPermission('manage_credentials');
   const canManage = hasPermission('manage_devices');
   const canBackupAll = hasPermission('manage_backups');
   const canRunBulk = hasPermission('run_bulk_operations');
@@ -51,7 +53,7 @@ export const DevicesPage: React.FC = () => {
     try {
       const [devs, creds, locs] = await Promise.all([
         apiRequest<DeviceItem[]>('/api/devices'),
-        apiRequest<CredentialProfile[]>('/api/credentials'),
+        apiRequest<CredentialProfile[]>('/api/credentials').catch(() => [] as CredentialProfile[]),
         apiRequest<DeviceLocationItem[]>('/api/locations'),
       ]);
       setDevices(devs);
@@ -155,6 +157,26 @@ export const DevicesPage: React.FC = () => {
     await apiRequest(`/api/devices/${device.id}`, { method: 'DELETE' });
     setNotice(`${device.hostname} silindi.`);
     loadData();
+  };
+
+  const handleResetHostKey = async (device: DeviceItem) => {
+    if (
+      !window.confirm(
+        `${device.hostname} için kayıtlı SSH host key silinsin mi?\n\nBunu yalnızca cihaz değiştirildiyse veya SSH anahtarı bilinçli olarak yenilendiyse kullanın. Sonraki bağlantıda yeni anahtar öğrenilir; beklenmedik bir değişiklikte bu işlem bir ortadaki adam (MITM) saldırısını gizleyebilir.`
+      )
+    )
+      return;
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ removed: boolean }>(`/api/devices/${device.id}/host-key`, { method: 'DELETE' });
+      setNotice(
+        res.removed
+          ? `${device.hostname}: SSH host key sıfırlandı; sonraki bağlantıda yeniden öğrenilecek.`
+          : `${device.hostname}: kayıtlı bir SSH host key bulunamadı.`
+      );
+    } catch (err) {
+      setNotice(err instanceof ApiError ? err.message : 'SSH host key sıfırlanamadı.');
+    }
   };
 
   const handleCsvImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -398,6 +420,15 @@ export const DevicesPage: React.FC = () => {
                         >
                           Yönet <ExternalLink className="h-3 w-3" />
                         </Link>
+                        {canManageCredentials && (
+                          <button
+                            onClick={() => handleResetHostKey(dev)}
+                            title="SSH host key sıfırla"
+                            className="rounded-lg border border-slate-300 bg-white p-1.5 text-slate-600 hover:border-amber-300 hover:text-amber-600 dark:border-slate-700 dark:bg-transparent dark:text-slate-300 dark:hover:border-amber-500/40 dark:hover:text-amber-400"
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         {canManage && (
                           <>
                             <button

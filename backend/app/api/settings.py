@@ -1,10 +1,12 @@
 from email.message import EmailMessage
+import logging
 import smtplib
 import socket
+import ssl
 import time
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -15,8 +17,10 @@ from app.core.rbac import ROLE_LABELS, Permission
 from app.database import get_db
 from app.models.user import User
 from app.schemas.settings import AdSettings, AllSystemSettings, RadiusSettings, SmtpSettings
+from app.services.alert_service import is_https_webhook_url
 from app.services.logging_service import log_audit
 from app.services.settings_service import (
+    SecretDecryptError,
     get_all_settings,
     get_radius_settings,
     get_smtp_settings,
@@ -24,6 +28,27 @@ from app.services.settings_service import (
 )
 
 router = APIRouter(prefix="/api/settings", tags=["System Settings"])
+logger = logging.getLogger("cisco_web_manager.settings")
+
+_MASKED = "********"
+_REENTER_SECRET = "Bağlantı bilgileri değiştiği için kayıtlı parola/secret kullanılamaz; lütfen yeniden girin."
+
+
+def _smtp_target_unchanged(cfg: SmtpSettings, saved: SmtpSettings) -> bool:
+    return (
+        cfg.host.strip() == saved.host.strip()
+        and cfg.port == saved.port
+        and cfg.username.strip() == saved.username.strip()
+    )
+
+
+def _radius_target_unchanged(cfg: dict, saved: RadiusSettings) -> bool:
+    return (
+        (cfg.get("server_host") or "").strip() == saved.server_host.strip()
+        and cfg.get("server_port") == saved.server_port
+        and (cfg.get("secondary_host") or "").strip() == saved.secondary_host.strip()
+        and cfg.get("secondary_port") == saved.secondary_port
+    )
 
 
 class TestAdRequest(BaseModel):
@@ -71,6 +96,67 @@ class TestRadiusResponse(BaseModel):
     attributes: list[str] = Field(default_factory=list)
 
 
+# Coarse failure categories for the "test connection" buttons. Derived from the exception TYPE only:
+# raw exception text and server banners never reach the response (they are logged at WARNING instead).
+_CAT_DNS = "DNS/ana makine adı bulunamadı"
+_CAT_REFUSED = "bağlantı reddedildi"
+_CAT_TIMEOUT = "zaman aşımı"
+_CAT_TLS = "TLS/sertifika doğrulaması başarısız"
+_CAT_AUTH = "kimlik doğrulama reddedildi"
+_CAT_SECRET = "Shared Secret hatalı veya yanıt yok"
+_CAT_OTHER = "diğer"
+
+_CATEGORY_BY_TYPE_NAME = {
+    "LDAPInvalidCredentialsResult": _CAT_AUTH,
+    "LDAPBindError": _CAT_AUTH,
+    "LDAPStartTLSError": _CAT_TLS,
+    "LDAPSSLConfigurationError": _CAT_TLS,
+    "LDAPSSLNotSupportedError": _CAT_TLS,
+    "LDAPCertificateError": _CAT_TLS,
+    "LDAPSocketReceiveError": _CAT_TIMEOUT,
+    "SSLCertVerificationError": _CAT_TLS,
+    "SSLError": _CAT_TLS,
+    "SMTPAuthenticationError": _CAT_AUTH,
+    "gaierror": _CAT_DNS,
+    "ConnectionRefusedError": _CAT_REFUSED,
+    "TimeoutError": _CAT_TIMEOUT,
+    "timeout": _CAT_TIMEOUT,
+}
+
+
+def _failure_category(exc: BaseException | str | None) -> str:
+    """Map an exception (or just its class name, as ldap_auth reports it) to a coarse category."""
+    if isinstance(exc, str):
+        return _CATEGORY_BY_TYPE_NAME.get(exc.split(":", 1)[0].strip(), _CAT_OTHER)
+    seen = 0
+    while exc is not None and seen < 6:
+        if isinstance(exc, smtplib.SMTPAuthenticationError):
+            return _CAT_AUTH
+        if isinstance(exc, socket.gaierror):
+            return _CAT_DNS
+        if isinstance(exc, ConnectionRefusedError):
+            return _CAT_REFUSED
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            return _CAT_TIMEOUT
+        if isinstance(exc, ssl.SSLError):
+            return _CAT_TLS
+        named = _CATEGORY_BY_TYPE_NAME.get(type(exc).__name__)
+        if named:
+            return named
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return _CAT_OTHER
+
+
+def _radius_failure_category(res) -> str:
+    # authenticate_radius_user only returns text, not the exception; its own fixed prefixes tell timeout from the rest
+    if res.status == "reject":
+        return _CAT_AUTH
+    if "yanıt vermedi" in (res.error or ""):
+        return _CAT_SECRET  # a wrong shared secret makes servers drop the request silently, so it looks like no reply
+    return _CAT_OTHER
+
+
 def _extract_group_cn(dn: str) -> str:
     first = dn.split(",")[0].strip()
     if first.lower().startswith("cn="):
@@ -93,6 +179,15 @@ def save_settings(
     current_user: User = Depends(require_permission(Permission.MANAGE_SETTINGS)),
     db: Session = Depends(get_db),
 ):
+    if payload.smtp.password == _MASKED and not _smtp_target_unchanged(payload.smtp, get_smtp_settings(db)):
+        raise HTTPException(status_code=400, detail=_REENTER_SECRET)
+    if payload.radius.shared_secret == _MASKED and not _radius_target_unchanged(
+        payload.radius.model_dump(), get_radius_settings(db)
+    ):
+        raise HTTPException(status_code=400, detail=_REENTER_SECRET)
+    for hook in (payload.alerts.teams_webhook_url, payload.alerts.slack_webhook_url):
+        if hook.strip() and not is_https_webhook_url(hook):
+            raise HTTPException(status_code=400, detail="Webhook adresleri https:// ile başlamalıdır.")
     updated = update_all_settings(db, payload)
     log_audit(
         db,
@@ -138,21 +233,19 @@ def test_ad_connection(
                 email=res.email,
                 groups=short_groups,
             )
-        return TestAdResponse(
-            success=False,
-            message=res.error or "AD doğrulaması başarısız.",
-            latency_ms=elapsed,
-            full_name=res.full_name or None,
-            email=res.email or None,
-            groups=short_groups,
-        )
+        logger.warning("AD test failed: %s", res.internal_error or res.error)
+        if res.internal_error:  # technical failure: category only, never the raw exception text
+            message = f"AD doğrulaması başarısız. Neden: {_failure_category(res.internal_error)}."
+        else:  # application-owned message (e.g. no authorised group)
+            message = f"AD doğrulaması başarısız: {res.error or 'bilinmeyen hata'}"[:300]
+        return TestAdResponse(success=False, message=message, latency_ms=elapsed)
 
     # Otherwise perform TCP + TLS/port reachability test
     try:
         parsed = urlparse(server_url if "://" in server_url else f"ldap://{server_url}")
         host = parsed.hostname
         if not host:
-            return TestAdResponse(success=False, message=f"Geçersiz LDAP URL formatı: {server_url}")
+            return TestAdResponse(success=False, message="Geçersiz LDAP URL formatı.")
         default_port = 636 if parsed.scheme.lower() == "ldaps" else 389
         port = parsed.port or default_port
         with socket.create_connection((host, port), timeout=5):
@@ -160,15 +253,17 @@ def test_ad_connection(
         elapsed = max(1, int((time.perf_counter() - started) * 1000))
         return TestAdResponse(
             success=True,
-            message=f"AD sunucusuna TCP erişimi başarılı: {host}:{port} ({elapsed} ms). Rol/grup eşleştirmesini doğrulamak için test kullanıcısı girip tekrar test edebilirsiniz.",
+            message=(
+                f"AD sunucusuna yalnızca TCP erişimi test edildi: {host}:{port} ({elapsed} ms). "
+                "StartTLS/bind ve rol eşleştirmesi doğrulanmadı; oturum açmanın çalıştığını görmek için test kullanıcısı girip tekrar test edin."
+            ),
             latency_ms=elapsed,
         )
     except Exception as exc:
         elapsed = max(1, int((time.perf_counter() - started) * 1000))
+        logger.warning("AD reachability test failed: %s: %s", type(exc).__name__, exc)
         return TestAdResponse(
-            success=False,
-            message=f"AD sunucusuna bağlanılamadı ({server_url}): {exc}",
-            latency_ms=elapsed,
+            success=False, message=f"AD sunucusuna bağlanılamadı. Neden: {_failure_category(exc)}.", latency_ms=elapsed
         )
 
 
@@ -185,8 +280,13 @@ def test_smtp_connection(
         return TestSmtpResponse(success=False, message="SMTP Host alanı boş olamaz.")
 
     password = cfg.password
-    if password == "********":
-        saved = get_smtp_settings(db, decrypt_password=True)
+    if password == _MASKED:
+        try:
+            saved = get_smtp_settings(db, decrypt_password=True)
+        except SecretDecryptError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not _smtp_target_unchanged(cfg, saved):
+            raise HTTPException(status_code=400, detail=_REENTER_SECRET)
         password = saved.password
 
     try:
@@ -200,8 +300,9 @@ def test_smtp_connection(
             "Bu mesajı aldıysanız 2FA OTP ve sistem uyarı e-postaları sorunsuz çalışıyor demektir.\n"
         )
 
+        tls_context = ssl.create_default_context()
         if cfg.port == 465:
-            with smtplib.SMTP_SSL(host, cfg.port, timeout=10) as server:
+            with smtplib.SMTP_SSL(host, cfg.port, timeout=10, context=tls_context) as server:
                 if cfg.username.strip() and password:
                     server.login(cfg.username.strip(), password)
                 server.send_message(msg)
@@ -209,7 +310,7 @@ def test_smtp_connection(
             with smtplib.SMTP(host, cfg.port, timeout=10) as server:
                 server.ehlo()
                 if cfg.use_tls:
-                    server.starttls()
+                    server.starttls(context=tls_context)
                     server.ehlo()
                 if cfg.username.strip() and password:
                     server.login(cfg.username.strip(), password)
@@ -223,10 +324,9 @@ def test_smtp_connection(
         )
     except Exception as exc:
         elapsed = max(1, int((time.perf_counter() - started) * 1000))
+        logger.warning("SMTP test failed (%s:%s): %s: %s", host, cfg.port, type(exc).__name__, exc)
         return TestSmtpResponse(
-            success=False,
-            message=f"SMTP bağlantı / gönderim hatası ({host}:{cfg.port}): {exc}",
-            latency_ms=elapsed,
+            success=False, message=f"SMTP bağlantı / gönderim hatası. Neden: {_failure_category(exc)}.", latency_ms=elapsed
         )
 
 
@@ -240,8 +340,13 @@ def test_radius_connection(
     rad_dict = payload.radius.model_dump()
     rad_dict["enabled"] = True
 
-    if rad_dict.get("shared_secret") == "********":
-        saved = get_radius_settings(db, decrypt_secret_value=True)
+    if rad_dict.get("shared_secret") == _MASKED:
+        try:
+            saved = get_radius_settings(db, decrypt_secret_value=True)
+        except SecretDecryptError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if not _radius_target_unchanged(rad_dict, saved):
+            raise HTTPException(status_code=400, detail=_REENTER_SECRET)
         rad_dict["shared_secret"] = saved.shared_secret
 
     res = authenticate_radius_user(
@@ -278,11 +383,10 @@ def test_radius_connection(
             challenge_state=res.state_hex,
             attributes=res.attributes,
         )
+    logger.warning("RADIUS test failed (status=%s): %s", res.status, res.error)
     return TestRadiusResponse(
         success=False,
-        status=res.status,
-        message=res.error or "RADIUS doğrulaması başarısız.",
+        status="error",
+        message=f"RADIUS doğrulaması başarısız. Neden: {_radius_failure_category(res)}.",
         latency_ms=elapsed,
-        server_used=res.server_used,
-        attributes=res.attributes,
     )

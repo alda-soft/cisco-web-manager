@@ -1,8 +1,11 @@
 from dataclasses import dataclass
+import logging
 import ssl
 from typing import Any
 
 from app.core.rbac import Role
+
+logger = logging.getLogger("cisco_web_manager.ldap")
 
 
 @dataclass
@@ -14,6 +17,7 @@ class LdapAuthResult:
     mapped_role: Role = Role.READ_ONLY
     groups: list[str] | None = None
     error: str | None = None
+    internal_error: str | None = None  # server-side diagnostics only; never return to unauthenticated callers
 
 
 def authenticate_ad_user(
@@ -33,7 +37,8 @@ def authenticate_ad_user(
         return LdapAuthResult(success=False, error="AD sunucu adresi veya Base DN yapılandırılmamış.")
 
     try:
-        from ldap3 import ALL, Connection, Server, Tls
+        from ldap3 import ALL, AUTO_BIND_TLS_BEFORE_BIND, Connection, Server, Tls
+        from ldap3.utils.conv import escape_filter_chars
 
         url_lower = server_url.lower()
         if url_lower.startswith("ldap://"):
@@ -43,21 +48,29 @@ def authenticate_ad_user(
         else:
             use_ssl = bool(ad_config.get("use_ssl", False))
 
-        tls = None
-        if use_ssl:
-            if ad_config.get("verify_cert", False):
-                tls = Tls(validate=ssl.CERT_REQUIRED)
-            else:
-                tls = Tls(validate=ssl.CERT_NONE, ciphers="DEFAULT:@SECLEVEL=0")
+        if ad_config.get("verify_cert", False):
+            tls = Tls(validate=ssl.CERT_REQUIRED)
+        else:
+            tls = Tls(validate=ssl.CERT_NONE)
 
         server = Server(server_url, use_ssl=use_ssl, tls=tls, get_info=ALL, connect_timeout=5)
 
         bind_user = username if ("\\" in username or "@" in username) else (f"{username}@{domain}" if domain else username)
-        conn = Connection(server, user=bind_user, password=password, auto_bind=True, receive_timeout=5)
+        # Plain ldap:// is upgraded with StartTLS before the bind so the password never travels in cleartext
+        conn = Connection(
+            server,
+            user=bind_user,
+            password=password,
+            auto_bind=True if use_ssl else AUTO_BIND_TLS_BEFORE_BIND,
+            receive_timeout=5,
+        )
 
         # Search user attributes and memberOf groups
         sam_name = username.split("\\")[-1].split("@")[0]
-        search_filter = f"(|(sAMAccountName={sam_name})(userPrincipalName={username}))"
+        search_filter = (
+            f"(|(sAMAccountName={escape_filter_chars(sam_name)})"
+            f"(userPrincipalName={escape_filter_chars(username)}))"
+        )
         conn.search(
             search_base=base_dn,
             search_filter=search_filter,
@@ -70,6 +83,8 @@ def authenticate_ad_user(
 
         if conn.entries:
             entry = conn.entries[0]
+            if hasattr(entry, "sAMAccountName") and entry.sAMAccountName.value:
+                sam_name = str(entry.sAMAccountName.value)
             if hasattr(entry, "mail") and entry.mail.value:
                 email = str(entry.mail.value)
             if hasattr(entry, "displayName") and entry.displayName.value:
@@ -98,7 +113,12 @@ def authenticate_ad_user(
             groups=groups,
         )
     except Exception as exc:
-        return LdapAuthResult(success=False, error=f"AD doğrulama hatası: {exc}")
+        logger.warning("AD authentication error: %s: %s", type(exc).__name__, exc)
+        return LdapAuthResult(
+            success=False,
+            error="Active Directory kimlik doğrulaması başarısız.",
+            internal_error=f"{type(exc).__name__}: {exc}",
+        )
 
 
 def _map_groups_to_role(groups: list[str], mapping: dict[str, str]) -> Role | None:

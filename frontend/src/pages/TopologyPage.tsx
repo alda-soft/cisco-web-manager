@@ -21,6 +21,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { apiRequest, downloadFile } from '../lib/api';
+import { useAuth } from '../context/AuthContext';
 
 interface TopoNode {
   id: string;
@@ -125,6 +126,7 @@ interface HardwareResp {
 }
 
 export const TopologyPage: React.FC = () => {
+  const { hasPermission } = useAuth();
   const [activeTab, setActiveTab] = useState<'map' | 'hardware'>('map');
   const [locationFilter, setLocationFilter] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -334,6 +336,7 @@ export const TopologyPage: React.FC = () => {
             </button>
           )}
 
+          {hasPermission('manage_devices') && (
           <button
             onClick={() => loadData(true)}
             disabled={refreshing}
@@ -342,6 +345,7 @@ export const TopologyPage: React.FC = () => {
             <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
             {refreshing ? 'Taranıyor...' : 'Canlı Yenile'}
           </button>
+          )}
         </div>
       </div>
 

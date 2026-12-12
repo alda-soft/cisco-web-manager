@@ -12,6 +12,7 @@ from app.models.approval import ChangeRequest
 from app.models.backup import ConfigBackup
 from app.models.device import CredentialProfile, Device, ProtectedPort
 from app.models.user import User
+from app.services.backup_service import store_config_text
 from app.services.logging_service import log_audit
 
 
@@ -47,7 +48,7 @@ def _seed_demo_backups(db: Session) -> None:
                 trigger_type="scheduled",
                 created_by="scheduler",
                 note="Gece 02:00 otomatik yedekleme",
-                config_text=older_cfg,
+                config_text=store_config_text(older_cfg),
                 config_hash=old_hash,
                 line_count=len(older_cfg.splitlines()),
                 size_bytes=len(older_cfg.encode("utf-8")),
@@ -62,7 +63,7 @@ def _seed_demo_backups(db: Session) -> None:
                 trigger_type="scheduled",
                 created_by="scheduler",
                 note="Gece 02:00 otomatik yedekleme (VLAN 100 & port açıklaması eklendi)",
-                config_text=current_cfg,
+                config_text=store_config_text(current_cfg),
                 config_hash=cur_hash,
                 line_count=len(current_cfg.splitlines()),
                 size_bytes=len(current_cfg.encode("utf-8")),

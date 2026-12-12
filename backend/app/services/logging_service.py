@@ -1,13 +1,39 @@
 import json
 import logging
+import re
 import socket
 from typing import Any
 from sqlalchemy.orm import Session
 
+from app.core.security import mask_cisco_config
 from app.models.log import AuditLog, AuthLog, CommandLog
 from app.services.settings_service import get_syslog_settings
 
 logger = logging.getLogger("cisco_web_manager.audit")
+
+
+_SENSITIVE_KEY_RE = re.compile(r"pass(?:word|wd)|secret|community|token|psk|private", re.IGNORECASE)
+
+
+def _mask_value(value: Any) -> Any:
+    """Mask config secrets in any str inside a (possibly nested) audit state value."""
+    if isinstance(value, str):
+        return mask_cisco_config(value)
+    if isinstance(value, dict):
+        return {
+            k: ("********" if isinstance(v, str) and v and _SENSITIVE_KEY_RE.search(str(k)) else _mask_value(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_mask_value(v) for v in value]
+    return value
+
+
+def _state_to_str(state: dict[str, Any] | str | None) -> str:
+    if state is None:
+        return ""
+    masked = _mask_value(state)
+    return json.dumps(masked, ensure_ascii=False, default=str) if isinstance(masked, dict) else (masked or "")
 
 
 def _forward_syslog(db: Session, facility_tag: str, message: str) -> None:
@@ -43,8 +69,11 @@ def log_audit(
     after_state: dict[str, Any] | str | None = None,
     status: str = "success",
 ) -> AuditLog:
-    before_str = json.dumps(before_state, ensure_ascii=False) if isinstance(before_state, dict) else (before_state or "")
-    after_str = json.dumps(after_state, ensure_ascii=False) if isinstance(after_state, dict) else (after_state or "")
+    # Secrets are masked at write time so no caller can persist or forward them.
+    summary = mask_cisco_config(summary or "")
+    target = mask_cisco_config(target or "")
+    before_str = _state_to_str(before_state)
+    after_str = _state_to_str(after_state)
 
     entry = AuditLog(
         user_id=user_id,
@@ -115,7 +144,8 @@ def log_command(
     success: bool = True,
     duration_ms: int = 0,
 ) -> CommandLog:
-    cmd_text = "\n".join(commands) if isinstance(commands, list) else commands
+    cmd_text = mask_cisco_config("\n".join(commands) if isinstance(commands, list) else commands)
+    output = mask_cisco_config(output or "")
     entry = CommandLog(
         user_id=user_id,
         username=username,

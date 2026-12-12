@@ -13,6 +13,7 @@ from app.models.device import Device
 from app.models.user import User
 from app.services.cli_policy import CLI_DIAGNOSTIC_PRESETS, evaluate_cli_command
 from app.services.logging_service import log_audit, log_command
+from app.services.port_service import take_pre_change_snapshot
 
 router = APIRouter(
     prefix="/api/devices/{device_id}/cli",
@@ -87,7 +88,8 @@ def execute_safe_cli(
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
 
-    allowed, blocked_reason = evaluate_cli_command(payload.command, payload.mode)
+    can_unmask = has_permission(current_user.role, Permission.VIEW_UNMASKED_CONFIG)
+    allowed, blocked_reason = evaluate_cli_command(payload.command, payload.mode, can_unmask)
     if not allowed:
         log_audit(
             db,
@@ -124,7 +126,6 @@ def execute_safe_cli(
     driver = get_driver_for_device(device)
     if payload.mode == "read":
         res = driver.run_cli_show(payload.command)
-        can_unmask = has_permission(current_user.role, Permission.VIEW_UNMASKED_CONFIG)
         out_text = res.output if can_unmask else mask_cisco_config(res.output)
         log_command(
             db,
@@ -149,11 +150,20 @@ def execute_safe_cli(
     # Config mode (L3 / Super Admin)
     store = get_state_store()
     lock_key = f"device:{device.id}"
-    if not store.acquire_lock(lock_key, ttl_seconds=30):
+    if not store.acquire_lock(lock_key, ttl_seconds=120):
         raise HTTPException(status_code=409, detail="Cihazda başka bir işlem yürütülüyor.")
 
     try:
         lines = [ln.strip() for ln in payload.command.splitlines() if ln.strip()]
+        take_pre_change_snapshot(
+            db,
+            device,
+            username=current_user.username,
+            user_id=current_user.id,
+            role=current_user.role,
+            client_ip=ip,
+            note="CLI config modu öncesi otomatik snapshot",
+        )
         res = driver.execute_config_commands(lines)
         log_command(
             db,
@@ -166,6 +176,9 @@ def execute_safe_cli(
             success=res.success,
             duration_ms=res.duration_ms,
         )
+        # Mask line by line BEFORE joining (any role): stored audit text must never hold a secret,
+        # independent of how the masker treats a joined string.
+        masked_lines = [mask_cisco_config(ln) for ln in lines]
         log_audit(
             db,
             user_id=current_user.id,
@@ -175,9 +188,9 @@ def execute_safe_cli(
             device_id=device.id,
             device_hostname=device.hostname,
             action="cli_config_execute",
-            target=lines[0][:100],
-            after_state={"commands": lines},
-            summary=f"Güvenli CLI (Config Modu): {'; '.join(lines)[:250]}",
+            target=masked_lines[0][:100],
+            after_state={"commands": masked_lines},
+            summary=f"Güvenli CLI (Config Modu): {'; '.join(masked_lines)[:250]}",
             status="success" if res.success else "failed",
         )
         return CliExecuteResponse(

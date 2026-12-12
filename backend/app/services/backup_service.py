@@ -5,12 +5,28 @@ import hashlib
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, joinedload
 
-from app.core.security import mask_cisco_config
+from app.core.security import decrypt_secret, encrypt_secret, mask_cisco_config
 from app.drivers.factory import get_driver_for_device
 from app.models.backup import ConfigBackup
 from app.models.device import Device
 from app.schemas.backup import ConfigBackupOut, ConfigDiffResponse, DiffRow
 from app.services.logging_service import log_audit, log_command
+
+
+_ENC_PREFIX = "enc:v1:"
+
+
+def store_config_text(plain: str) -> str:
+    """Encrypt backup config text at rest with the vault key (recognisable prefix)."""
+    return _ENC_PREFIX + encrypt_secret(plain) if plain else plain
+
+
+def read_config_text(backup: ConfigBackup) -> str:
+    """Single read path for ConfigBackup.config_text; legacy plaintext rows are returned as-is."""
+    raw = backup.config_text or ""
+    if raw.startswith(_ENC_PREFIX):
+        return decrypt_secret(raw[len(_ENC_PREFIX):])
+    return raw
 
 
 def create_device_backup(
@@ -42,7 +58,7 @@ def create_device_backup(
         trigger_type=trigger_type,
         created_by=created_by,
         note=note,
-        config_text=config_text,
+        config_text=store_config_text(config_text),
         config_hash=cfg_hash,
         line_count=len(config_text.splitlines()),
         size_bytes=len(config_text.encode("utf-8")),
@@ -87,13 +103,17 @@ def backup_all_online_devices(
     user_id: int | None = None,
     role: str = "system",
     ip_address: str = "127.0.0.1",
+    allowed_ids: set[int] | None = None,
 ) -> dict:
-    devices = db.scalars(
+    stmt = (
         select(Device)
         .options(joinedload(Device.credential_profile))
         .where(Device.status != "offline")
         .order_by(Device.hostname)
-    ).unique().all()
+    )
+    if allowed_ids is not None:
+        stmt = stmt.where(Device.id.in_(allowed_ids)) if allowed_ids else stmt.where(Device.id == -1)
+    devices = db.scalars(stmt).unique().all()
 
     succeeded = 0
     failed = 0
@@ -124,8 +144,8 @@ def compute_backup_diff(
     *,
     masked: bool,
 ) -> ConfigDiffResponse:
-    left_txt = mask_cisco_config(left.config_text) if masked else left.config_text
-    right_txt = mask_cisco_config(right.config_text) if masked else right.config_text
+    left_txt = mask_cisco_config(read_config_text(left)) if masked else read_config_text(left)
+    right_txt = mask_cisco_config(read_config_text(right)) if masked else read_config_text(right)
 
     left_lines = left_txt.splitlines()
     right_lines = right_txt.splitlines()

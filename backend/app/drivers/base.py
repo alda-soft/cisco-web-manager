@@ -221,7 +221,33 @@ def normalize_mac(raw: str) -> str:
     return ":".join(cleaned[i : i + 2] for i in range(0, 12, 2))
 
 
+MAX_OUTPUT_CHARS = 2 * 1024 * 1024
+_TRUNCATION_MARKER = "\n... [çıktı {n} karakter üzerinde kesildi] ..."
+
+
+def cap_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    """Truncate oversized device output (protects parsers/regexes and API responses)."""
+    if isinstance(text, str) and len(text) > limit:
+        return text[:limit] + _TRUNCATION_MARKER.format(n=limit)
+    return text
+
+
 class BaseCiscoDriver(ABC):
+    @staticmethod
+    def _check_lines(lines: list[str]) -> None:
+        """Driver-boundary guard: every command sent to a device must be single-line printable ASCII.
+
+        Raises UnsafeCommandError (a ValueError) which callers must let propagate.
+        Banner commands are single-line (`banner motd ^C text ^C`), so they pass unchanged.
+        """
+        from app.services.command_safety import assert_safe_lines
+
+        assert_safe_lines(list(lines))
+
+    @classmethod
+    def _check_line(cls, line: str) -> None:
+        cls._check_lines([line])
+
     @abstractmethod
     def test_connection(self) -> ConnectionTestResult:
         pass

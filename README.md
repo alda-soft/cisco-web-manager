@@ -87,13 +87,17 @@ npm run dev -- --host 127.0.0.1 --port 5173
 ```
 Web Arayüzü: `http://127.0.0.1:5173`
 
-### 3. Otomatik Testler (`17 / 17` Entegrasyon Testi)
+### 3. Otomatik Testler
+`pytest`/`httpx` artık `requirements-dev.txt` içindedir; `requirements.txt` yalnızca çalışma zamanı bağımlılıklarını içerir.
 ```powershell
 cd backend
+.\.venv\Scripts\pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-### Varsayılan Demo Hesapları (`SEED_DEMO_DATA=true`)
+### Varsayılan Demo Hesapları (yalnızca `ENVIRONMENT=development` + `SEED_DEMO_DATA=true`)
+Production'da `SEED_DEMO_DATA=true` ise backend başlamaz. Bu parolalar herkese açıktır; demo hesapları canlı ortamda asla kullanılmamalıdır.
+
 | Rol | Kullanıcı Adı | Şifre | Açıklama |
 | :--- | :--- | :--- | :--- |
 | Super Admin (Break-Glass) | `admin` | `Admin123!` | Tam yetki |
@@ -121,4 +125,7 @@ Detaylı deployment, sertifika ve yedekleme adımları için [Teknik Deployment 
 ## Güvenlik Uyarısı & Lisans
 
 - Canlı ortamda `.env` dosyasındaki **`VAULT_MASTER_KEY`** değerini mutlaka güvenli bir şifre kasasında yedekleyin; kaybolursa veritabanındaki şifreli SSH parolaları çözülemez.
+- Backend, `ENVIRONMENT=development` dışında varsayılan/zayıf `JWT_SECRET_KEY`, geçersiz Fernet `VAULT_MASTER_KEY`, zayıf veya `CHANGE_ME…` yer tutuculu `INIT_ADMIN_PASSWORD` / `REDIS_PASSWORD` ya da `SEED_DEMO_DATA=true` ile başlamayı reddeder (startup guard).
+- Switch SSH host key'leri ilk bağlantıda sabitlenir (`SSH_HOST_KEY_POLICY=tofu`). Cihaz bilerek değiştirildiğinde Cihazlar ekranındaki **SSH host key sıfırla** işlemi (`manage_credentials` yetkisi) kullanılır.
+- Web CLI read modu yalnızca `show …` (isteğe bağlı tek `| include/exclude/begin/section/count` filtresi) ile `ping`/`traceroute` komutlarını kabul eder; default route (0.0.0.0/0, ::/0) uygulama üzerinden değiştirilemez.
 - Bu proje [MIT Lisansı](LICENSE) altında açık kaynak olarak yayınlanmıştır.

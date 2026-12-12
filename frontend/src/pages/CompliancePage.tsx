@@ -245,6 +245,7 @@ export const CompliancePage: React.FC = () => {
             CSV Rapor
           </button>
 
+          {hasPermission('manage_devices') && (
           <button
             onClick={() => loadAudit(true)}
             disabled={refreshing}
@@ -253,6 +254,7 @@ export const CompliancePage: React.FC = () => {
             <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
             {refreshing ? 'Denetleniyor...' : 'Yeniden Tara'}
           </button>
+          )}
         </div>
       </div>
 

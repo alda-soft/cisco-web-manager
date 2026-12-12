@@ -4,8 +4,9 @@ from email.message import EmailMessage
 import hashlib
 import logging
 import smtplib
+import ssl
 import threading
-from urllib.request import Request as UrlRequest, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request as UrlRequest, build_opener
 import json
 
 from sqlalchemy import desc, select
@@ -18,7 +19,7 @@ from app.models.alert import AlertEvent
 from app.models.backup import ConfigBackup
 from app.models.device import Device
 from app.schemas.alert import DeviceHealthItem, HealthOverviewResponse, TestNotificationResponse
-from app.services.settings_service import get_alert_settings, get_smtp_settings
+from app.services.settings_service import SecretDecryptError, get_alert_settings, get_smtp_settings
 
 logger = logging.getLogger("cisco_web_manager.alerts")
 _HEALTH_CACHE_KEY = "cache:health_overview"
@@ -26,20 +27,40 @@ _BG_REFRESH_LOCK = threading.Lock()
 _BG_REFRESH_RUNNING = False
 
 
+class _HttpsOnlyRedirect(HTTPRedirectHandler):
+    """Follow redirects only when the target is https (no downgrade / file:// / ftp://)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def is_https_webhook_url(url: str) -> bool:
+    return url.strip().lower().startswith("https://")
+
+
 def _post_webhook(url: str, payload: dict) -> tuple[bool, str]:
+    if not is_https_webhook_url(url):
+        return False, "Webhook adresi https:// ile başlamalıdır."
     try:
         data = json.dumps(payload).encode("utf-8")
-        req = UrlRequest(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-        with urlopen(req, timeout=5) as resp:
+        req = UrlRequest(url.strip(), data=data, headers={"Content-Type": "application/json"}, method="POST")
+        opener = build_opener(HTTPSHandler(context=ssl.create_default_context()), _HttpsOnlyRedirect())
+        with opener.open(req, timeout=5) as resp:
             if 200 <= resp.status < 300:
                 return True, f"HTTP {resp.status}"
             return False, f"HTTP {resp.status}"
     except Exception as exc:
-        return False, str(exc)
+        logger.warning("Webhook delivery failed: %s", exc)
+        return False, "Webhook gönderilemedi"
 
 
 def _send_alert_email(db: Session, recipients: list[str], title: str, message: str) -> tuple[bool, str]:
-    smtp_cfg = get_smtp_settings(db, decrypt_password=True)
+    try:
+        smtp_cfg = get_smtp_settings(db, decrypt_password=True)
+    except SecretDecryptError:
+        return False, "SMTP parolası çözülemedi"
     if not smtp_cfg.enabled or not smtp_cfg.host.strip():
         logger.info("[DEV ALERT EMAIL] To=%s Subject=%s Body=%s", recipients, title, message)
         return True, "SMTP devre dışı (geliştirme günlüğüne yazıldı)"
@@ -52,13 +73,14 @@ def _send_alert_email(db: Session, recipients: list[str], title: str, message: s
         msg.set_content(message)
         with smtplib.SMTP(smtp_cfg.host, smtp_cfg.port, timeout=10) as server:
             if smtp_cfg.use_tls:
-                server.starttls()
+                server.starttls(context=ssl.create_default_context())
             if smtp_cfg.username and smtp_cfg.password:
                 server.login(smtp_cfg.username, smtp_cfg.password)
             server.send_message(msg)
         return True, "SMTP ile gönderildi"
     except Exception as exc:
-        return False, f"SMTP hatası: {exc}"
+        logger.warning("Alert SMTP delivery failed: %s", exc)
+        return False, "SMTP gönderimi başarısız"
 
 
 def dispatch_alert_channels(db: Session, severity: str, title: str, message: str) -> tuple[list[str], list[str]]:
@@ -222,9 +244,14 @@ def _probe_single_device_health(device_id: int, cpu_threshold: int, memory_thres
         db.close()
 
 
-def collect_health_and_evaluate(db: Session, *, create_alerts: bool = False) -> HealthOverviewResponse:
+def collect_health_and_evaluate(
+    db: Session, *, create_alerts: bool = False, allowed_ids: set[int] | None = None
+) -> HealthOverviewResponse:
     alert_cfg = get_alert_settings(db)
-    devices = db.scalars(select(Device).order_by(Device.hostname)).all()
+    dev_stmt = select(Device).order_by(Device.hostname)
+    if allowed_ids is not None:
+        dev_stmt = dev_stmt.where(Device.id.in_(allowed_ids)) if allowed_ids else dev_stmt.where(Device.id == -1)
+    devices = db.scalars(dev_stmt).all()
     dev_by_id = {d.id: d for d in devices}
 
     items: list[DeviceHealthItem] = []
@@ -299,7 +326,8 @@ def collect_health_and_evaluate(db: Session, *, create_alerts: bool = False) -> 
         devices=items,
         new_alerts_created=new_alerts,
     )
-    get_state_store().set_json(_HEALTH_CACHE_KEY, response.model_dump(mode="json"), ttl_seconds=300)
+    if allowed_ids is None:  # a scoped (partial) result must never replace the global cache
+        get_state_store().set_json(_HEALTH_CACHE_KEY, response.model_dump(mode="json"), ttl_seconds=300)
     return response
 
 

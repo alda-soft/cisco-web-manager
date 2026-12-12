@@ -20,6 +20,7 @@ from app.schemas.port import (
 from app.services.logging_service import log_audit, log_command
 from app.services.port_service import (
     apply_port_change,
+    device_write_lock,
     get_device_ports_and_vlans,
     invalidate_device_ports_cache,
     preview_port_change,
@@ -102,12 +103,25 @@ def toggle_protected_port(
     db: Session = Depends(get_db),
 ):
     device = _load_device(db, device_id)
-    existing = db.scalar(
+    # Resolve to the device's canonical port name (same lookup the PATCH route uses)
+    ports = get_driver_for_device(device).get_ports()
+    port = next((p for p in ports if p.name == port_name or p.short_name == port_name), None)
+    if port is not None:
+        names = {port.name, port.short_name, port_name}
+        port_name = port.name
+    elif payload.is_protected:
+        raise HTTPException(status_code=404, detail=f"Port bulunamadı: {port_name}")
+    else:
+        names = {port_name}  # allow removing a stale entry whose port no longer exists
+    rows = db.scalars(
         select(ProtectedPort).where(
             ProtectedPort.device_id == device.id,
-            ProtectedPort.port_name == port_name,
+            ProtectedPort.port_name.in_(names),
         )
-    )
+    ).all()
+    existing = next((r for r in rows if r.port_name == port_name), rows[0] if rows else None)
+    if existing is not None and payload.is_protected and existing.port_name != port_name:
+        existing.port_name = port_name  # migrate legacy non-canonical entry to the canonical name
 
     if payload.is_protected:
         if existing:
@@ -123,8 +137,8 @@ def toggle_protected_port(
             )
         summary = f"{port_name} Korumalı Port olarak işaretlendi ({payload.reason})."
     else:
-        if existing:
-            db.delete(existing)
+        for r in rows:
+            db.delete(r)
         summary = f"{port_name} Korumalı Port etiketi kaldırıldı."
 
     db.commit()
@@ -155,7 +169,8 @@ def save_device_config(
 ):
     device = _load_device(db, device_id)
     driver = get_driver_for_device(device)
-    res = driver.save_config()
+    with device_write_lock(device):
+        res = driver.save_config()
 
     if res.success:
         device.last_backup_at = datetime.now(timezone.utc)

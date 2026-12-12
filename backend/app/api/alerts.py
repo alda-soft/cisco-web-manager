@@ -95,7 +95,7 @@ def scan_health_and_alerts(
     current_user: User = Depends(require_permission(Permission.MANAGE_ALERTS)),
     db: Session = Depends(get_db),
 ):
-    res = collect_health_and_evaluate(db, create_alerts=True)
+    res = collect_health_and_evaluate(db, create_alerts=True, allowed_ids=get_allowed_device_ids(db, current_user))
     log_audit(
         db,
         user_id=current_user.id,
@@ -103,7 +103,7 @@ def scan_health_and_alerts(
         role=current_user.role,
         ip_address=get_client_ip(request),
         action="health_scan",
-        target="all_devices",
+        target="all_devices" if get_allowed_device_ids(db, current_user) is None else "scoped_devices",
         summary=f"Sağlık & Config Drift taraması yapıldı ({len(res.devices)} cihaz, {res.new_alerts_created} yeni uyarı).",
     )
     return res

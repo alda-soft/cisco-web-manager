@@ -403,6 +403,7 @@ class MockCiscoDriver(BaseCiscoDriver):
         vlan_id: int | None = None,
         admin_state: str | None = None,
     ) -> CommandExecResult:
+        self._check_lines([f"interface {port_name}", *commands])
         start = time.perf_counter()
         with _MOCK_LOCK:
             st = self._get_state()
@@ -455,6 +456,7 @@ class MockCiscoDriver(BaseCiscoDriver):
 
     def create_vlan(self, vlan_id: int, name: str) -> CommandExecResult:
         commands = [f"vlan {vlan_id}", f"name {name}", "exit"]
+        self._check_lines(commands)
         with _MOCK_LOCK:
             st = self._get_state()
             existing = next((v for v in st["vlans"] if v.vlan_id == vlan_id), None)
@@ -486,6 +488,7 @@ class MockCiscoDriver(BaseCiscoDriver):
             "power inline never",
             "power inline auto",
         ]
+        self._check_lines(commands)
         with _MOCK_LOCK:
             st = self._get_state()
             port = next((p for p in st["ports"] if p.name == port_name or p.short_name == port_name), None)
@@ -524,6 +527,7 @@ class MockCiscoDriver(BaseCiscoDriver):
         )
 
     def execute_config_commands(self, commands: list[str]) -> CommandExecResult:
+        self._check_lines(commands)
         start = time.perf_counter()
         with _MOCK_LOCK:
             st = self._get_state()
@@ -698,6 +702,7 @@ class MockCiscoDriver(BaseCiscoDriver):
         return CommandExecResult(True, cmds, out, 40)
 
     def run_cli_show(self, command: str) -> CommandExecResult:
+        self._check_line(command)
         cmd = command.strip()
         low = cmd.lower()
         with _MOCK_LOCK:

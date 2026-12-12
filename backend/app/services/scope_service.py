@@ -1,10 +1,12 @@
 import re
+from contextlib import contextmanager
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, false, or_, select
 from sqlalchemy.orm import Session
 
-from app.core.rbac import Role
+from app.core.rbac import Permission, Role, has_permission
+from app.core.store import get_state_store
 from app.models.device import Device
 from app.models.user import User, UserDeviceAccess, UserDeviceScope
 
@@ -66,6 +68,25 @@ def filter_visible_devices(db: Session, user: User, devices: list[Device]) -> li
     return [d for d in devices if d.id in allowed]
 
 
+def log_scope_clause(db: Session, user: User, model):
+    """SQL clause limiting log rows (AuditLog / CommandLog / AuthLog) to the caller's scope.
+
+    Returns None when the caller is not device-restricted. Otherwise a row is visible when it
+    references an allowed device, or when it has no device reference and belongs to the caller.
+    Single shared helper for logs and dashboard so aggregates cannot drift apart.
+    """
+    allowed = get_allowed_device_ids(db, user)
+    if allowed is None:
+        return None
+    own = model.username == user.username
+    if hasattr(model, "user_id"):
+        own = or_(own, model.user_id == user.id)
+    if not hasattr(model, "device_id"):  # AuthLog: no device reference
+        return own
+    on_device = model.device_id.in_(allowed) if allowed else false()
+    return or_(on_device, and_(model.device_id.is_(None), own))
+
+
 def assert_device_access(db: Session, user: User, device_id: int) -> None:
     """Raise 403 Forbidden if user tries to access/modify an unauthorized or Helpdesk-blocked Core/BB device."""
     allowed = get_allowed_device_ids(db, user)
@@ -118,3 +139,30 @@ def set_user_device_scope(
 
     db.commit()
     return restricted, valid_ids
+
+
+@contextmanager
+def scan_guard(user: User, kind: str, refresh: bool, ttl_seconds: int = 180):
+    """Guard fan-out scans (SSH to every device).
+
+    `refresh=true` requires a role that can manage devices and takes a single-flight store lock
+    `scan:<kind>`; when a scan is already running the cached result is served with a notice.
+    Yields (effective_refresh, notice).
+    """
+    if not refresh:
+        yield False, None
+        return
+    if not has_permission(user.role, Permission.MANAGE_DEVICES):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Canlı yenileme (refresh) yalnızca cihaz yönetimi yetkisi olan roller için kullanılabilir.",
+        )
+    store = get_state_store()
+    lock_key = f"scan:{kind}"
+    if not store.acquire_lock(lock_key, ttl_seconds):
+        yield False, "Bu tarama zaten çalışıyor; önbellekteki son sonuç gösteriliyor."
+        return
+    try:
+        yield True, None
+    finally:
+        store.release_lock(lock_key)

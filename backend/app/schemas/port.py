@@ -1,4 +1,6 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.services.command_safety import UnsafeCommandError, assert_safe_line
 
 
 class PortOut(BaseModel):
@@ -42,6 +44,17 @@ class PortChangeRequest(BaseModel):
     vlan_id: int | None = Field(default=None, ge=1, le=4094)
     admin_state: str | None = Field(default=None, pattern="^(up|down)$")
     save_config: bool | None = None  # None -> follow system auto_write_memory setting
+
+    @field_validator("description")
+    @classmethod
+    def _description_is_safe_line(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        try:
+            assert_safe_line(v.strip())
+        except UnsafeCommandError as exc:
+            raise ValueError(f"Geçersiz açıklama: {exc}")
+        return v
 
 
 class DryRunResponse(BaseModel):

@@ -27,7 +27,7 @@ class ChangeRequest(Base):
 
     status: Mapped[str] = mapped_column(
         String(24), default="pending", index=True, nullable=False
-    )  # pending | approved | rejected | executed | failed | cancelled
+    )  # pending | executing | approved | rejected | executed | failed | cancelled
 
     requested_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     requested_by_username: Mapped[str] = mapped_column(String(64), nullable=False)
