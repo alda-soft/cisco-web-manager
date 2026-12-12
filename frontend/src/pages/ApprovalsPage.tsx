@@ -197,6 +197,7 @@ export const ApprovalsPage: React.FC = () => {
   const statusBadge = (st: string) => {
     if (st === 'pending') return { cls: 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300', label: 'Onay Bekliyor' };
     if (st === 'executed') return { cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300', label: 'Onaylandı & Uygulandı' };
+    if (st === 'executing') return { cls: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-500/20 dark:text-cyan-300', label: 'Uygulanıyor' };
     if (st === 'rejected') return { cls: 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300', label: 'Reddedildi' };
     if (st === 'cancelled') return { cls: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400', label: 'İptal Edildi' };
     return { cls: 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300', label: 'Uygulama Hatası' };

@@ -51,7 +51,7 @@ export const DevicesPage: React.FC = () => {
     try {
       const [devs, creds, locs] = await Promise.all([
         apiRequest<DeviceItem[]>('/api/devices'),
-        apiRequest<CredentialProfile[]>('/api/credentials'),
+        apiRequest<CredentialProfile[]>('/api/credentials').catch(() => [] as CredentialProfile[]),
         apiRequest<DeviceLocationItem[]>('/api/locations'),
       ]);
       setDevices(devs);
