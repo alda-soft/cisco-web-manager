@@ -46,7 +46,7 @@ Bu doküman, **Cisco Web Manager (v2.0)** platformunun Ubuntu Server üzerinde c
 | `cwm-frontend` | `nginx:1.27-alpine` + React 18 build | Statik SPA servis + HTTPS TLS sonlandırma + `/api/` reverse proxy (`180s` timeout) | `./certs:/etc/nginx/certs:ro` |
 | `cwm-backend` | `python:3.13-slim` + FastAPI + Uvicorn | REST API, Netmiko SSH motoru, RBAC, arka plan sağlık & yedekleme görevleri | — (durumsuz) |
 | `cwm-postgres` | `postgres:16-alpine` | Kullanıcılar, cihazlar, şifreli Vault, korumalı portlar, yedekler, loglar | `pg_data` |
-| `cwm-redis` | `redis:7-alpine` (`appendonly yes`) | Oturumlar (Idle Timeout), 2FA OTP'ler, cihaz kilitleri, sağlık & port önbellekleri | `redis_data` |
+| `cwm-redis` | `redis:7-alpine` (`appendonly yes`, `requirepass` = `REDIS_PASSWORD`) | Oturumlar (Idle Timeout), 2FA OTP'ler, cihaz kilitleri, sağlık & port önbellekleri | `redis_data` |
 
 ---
 
@@ -68,8 +68,8 @@ sudo bash /opt/cisco-web-manager/deploy/ubuntu-setup.sh
 1. Saat dilimini `Europe/Istanbul` olarak ayarlar.
 2. Resmi Docker deposunu ekleyip `docker-ce`, `docker-buildx-plugin`, `docker-compose-plugin` kurar.
 3. `/opt/cisco-web-manager/certs/` içine 10 yıllık Self-Signed SSL sertifikası (`server.crt`, `server.key`) üretir (mevcutsa dokunmaz).
-4. `/opt/cisco-web-manager/.env` yoksa kriptografik olarak güvenli rastgele **`POSTGRES_PASSWORD`**, **`JWT_SECRET_KEY`**, **`VAULT_MASTER_KEY`** (32-byte Fernet) ve ilk **`admin` şifresini** üretip `chmod 600` ile korur (mevcutsa üzerine yazmaz).
-5. UFW güvenlik duvarında `22`, `80`, `443` portlarını açar ve `docker compose up -d --build` ile tüm yığını ayağa kaldırır.
+4. `/opt/cisco-web-manager/.env` yoksa kriptografik olarak güvenli rastgele **`POSTGRES_PASSWORD`**, **`JWT_SECRET_KEY`**, **`VAULT_MASTER_KEY`** (32-byte Fernet), **`REDIS_PASSWORD`** (64 hex) ve ilk **`admin` şifresini** üretip `chmod 600` ile korur. Mevcut `.env` korunur; yalnızca `REDIS_PASSWORD` eksik veya geçersizse eklenir. `VAULT_MASTER_KEY` terminale yazdırılmaz; `.env` içinden yedekleyin.
+5. UFW'ye `22`, `80`, `443` izin kurallarını ekler; UFW'yi yalnızca zaten aktifse, `ENABLE_UFW=yes` verilmişse veya etkileşimli onay alınırsa etkinleştirir. Ardından `docker compose up -d --build` ile tüm yığını ayağa kaldırır.
 
 ---
 
@@ -77,25 +77,29 @@ sudo bash /opt/cisco-web-manager/deploy/ubuntu-setup.sh
 
 | Değişken | Açıklama |
 | :--- | :--- |
-| `ENVIRONMENT=production` | Swagger `/docs` ve `/redoc` uç noktalarını kapatır, demo davranışlarını devre dışı bırakır |
-| `SEED_DEMO_DATA=false` | Sahte demo switch ve demo kullanıcıların oluşturulmasını engeller; giriş ekranında demo kutusunu gizler |
+| `ENVIRONMENT=production` | `development` dışındaki her değer production kabul edilir: Swagger `/docs` ve `/redoc` kapalıdır, startup guard zorunludur (zayıf/yer tutucu secret ile backend başlamaz) |
+| `SEED_DEMO_DATA=false` | Production'da zorunludur; `true` ise backend başlamaz. Daha önce demo verisiyle çalışmış sistemlerde demo kullanıcılarını (`neteng`, `helpdesk`, `auditor`, `admin2fa`) pasifleştirin |
 | `JWT_SECRET_KEY` | JWT oturum imzalama anahtarı (64 hex karakter) |
 | `VAULT_MASTER_KEY` | **KRİTİK!** Credential Vault (Fernet AES) ana şifreleme anahtarı. Kaybolursa veritabanındaki şifreli Cisco SSH parolaları geri çözülemez! **Mutlaka kurum içi şifre kasasında (KeePass / Vault) yedeklenmelidir.** |
 | `POSTGRES_PASSWORD` | `cwm_user` veritabanı parolası |
+| `REDIS_PASSWORD` | Redis parolası (zorunlu, yalnızca hex; `REDIS_URL` içinde kullanılır) |
+| `VAULT_MASTER_KEY_OLD` | Anahtar rotasyonu sırasında eski vault anahtarı (normalde boş) |
+| `SSH_HOST_KEY_POLICY` | `tofu` (varsayılan; ilk bağlantıda SSH host key sabitlenir), `strict` (bilinmeyen anahtar reddedilir; önce `tofu` ile öğrenin), `off` |
+| `ENABLE_UFW` | Kurulum scriptinde `yes` ise UFW etkileşimsiz etkinleştirilir |
 | `CORS_ORIGINS` | İzin verilen web origin adresleri (örn. `https://10.10.10.10,https://netops.corp.local`) |
 
 ---
 
 ## 6. Sıfır Veri Kaybı ile Güncelleme Prosedürü
 
-Dağıtım paketi (`cisco-web-manager-deploy.tar.gz`) içine `.env`, `certs/` ve veritabanı dosyaları **dahil edilmez**. Ayrıca yeni özelliklerin veritabanı tabloları ayrı tablo olarak eklendiğinden mevcut PostgreSQL verileri (`devices`, `users`, `credential_profiles`, `config_backups`, `audit_logs`) hiç bozulmaz.
+Dağıtım paketi (`cisco-web-manager-deploy.tar.gz`) içine `.env`, `certs/` ve veritabanı dosyaları **dahil edilmez**. Ayrıca yeni özelliklerin veritabanı tabloları ayrı tablo olarak eklendiğinden mevcut PostgreSQL verileri (`devices`, `users`, `credential_profiles`, `config_backups`, `audit_logs`) hiç bozulmaz. Yeni `ssh_host_keys` tablosu açılışta otomatik oluşturulur; yeni config yedekleri `VAULT_MASTER_KEY` ile şifreli (`enc:v1:` önekiyle) saklanır, eski düz metin yedekler okunmaya devam eder.
 
 ### 1. Yeni Paketi Gönderin (Yönetici Makinesinden)
 ```powershell
 scp -o StrictHostKeyChecking=accept-new ".\deploy\cisco-web-manager-deploy.tar.gz" cwm-admin@10.10.10.10:~/
 ```
 
-### 2. Yedek Alıp Sadece Uygulama Katmanını Güncelleyin (Ubuntu SSH)
+### 2. Yedek Alıp Yığını Güncelleyin (Ubuntu SSH)
 ```bash
 # 1) Güncelleme öncesi anlık PostgreSQL yedeği al
 sudo docker exec cwm-postgres pg_dump -U cwm_user cisco_web_manager > ~/cwm_backup_$(date +%Y%m%d_%H%M).sql
@@ -103,8 +107,11 @@ sudo docker exec cwm-postgres pg_dump -U cwm_user cisco_web_manager > ~/cwm_back
 # 2) Yeni kaynak kodları çıkar (.env ve certs/ etkilenmez)
 sudo tar -xzf ~/cisco-web-manager-deploy.tar.gz -C /opt/cisco-web-manager
 
-# 3) Sadece backend ve frontend konteynerlerini yeniden derle (postgres ve redis kesintisiz kalır)
-cd /opt/cisco-web-manager && sudo docker compose up -d --build backend frontend
+# 3) Eksikse REDIS_PASSWORD ekleyin (zorunlu; yalnızca hex)
+sudo grep -Eq '^REDIS_PASSWORD=[0-9a-fA-F]{32,}$' /opt/cisco-web-manager/.env || echo "REDIS_PASSWORD=$(python3 -c 'import secrets;print(secrets.token_hex(32))')" | sudo tee -a /opt/cisco-web-manager/.env >/dev/null
+
+# 4) Tüm yığını güncelleyin (yapılandırması değişen postgres/redis kısa süreli yeniden başlatılır; veriler korunur)
+cd /opt/cisco-web-manager && sudo docker compose up -d --build
 ```
 
 ---
@@ -119,6 +126,8 @@ sudo cp kurumsal_fullchain.crt /opt/cisco-web-manager/certs/server.crt
 sudo cp kurumsal_private.key /opt/cisco-web-manager/certs/server.key
 sudo chmod 644 /opt/cisco-web-manager/certs/server.crt
 sudo chmod 600 /opt/cisco-web-manager/certs/server.key
+# nginx konteyneri DAC_OVERRIDE yetkisi olmadan çalışır; dosyalar root'a ait olmalıdır:
+sudo chown root:root /opt/cisco-web-manager/certs/server.crt /opt/cisco-web-manager/certs/server.key
 
 # Eğer alan adı değiştiyse .env içindeki CORS_ORIGINS satırına yeni HTTPS domain'i ekleyin:
 # CORS_ORIGINS=https://10.10.10.10,https://netops.corp.local
@@ -141,7 +150,7 @@ Ubuntu'da `sudo crontab -e` ile her gece `03:00`'te 14 günlük otomatik yedek t
 # .sql yedeğinden geri yükleme:
 cat ~/cwm_backup_20261208.sql | sudo docker exec -i cwm-postgres psql -U cwm_user -d cisco_web_manager
 ```
-> **Hatırlatma:** Farklı bir sunucuda geri dönüş yaparken eski sunucudaki **`VAULT_MASTER_KEY`** değerini yeni `.env` dosyasına koymanız gerekir; aksi halde şifreli switch parolaları çözülemez.
+> **Hatırlatma:** Farklı bir sunucuda geri dönüş yaparken eski sunucudaki **`VAULT_MASTER_KEY`** değerini yeni `.env` dosyasına koymanız gerekir; aksi halde şifreli switch parolaları ve şifreli config yedekleri çözülemez.
 
 ---
 
@@ -165,6 +174,10 @@ sudo cat /opt/cisco-web-manager/.env
 ```
 
 ### Sık Karşılaşılan Durumlar
-- **AD LDAPS (`636`) `Connection reset by peer` hatası:** Windows DC üzerinde geçerli bir LDAPS sunucu sertifikası yoksa oluşur. URL'yi `ldap://<DC_IP>:389` yapın veya DC'ye LDAPS sertifikası kurun; **Sistem Ayarları → AD / LDAP Test Et** ile anında doğrulayabilirsiniz.
+- **AD bağlantı hatası:** `ldap://` URL'lerinde parola gönderilmeden önce StartTLS zorunludur; DC'de geçerli bir sunucu sertifikası gerekir (LDAPS veya StartTLS). Sertifika doğrulama (`verify_cert`) varsayılan olarak açıktır. Testi mutlaka bir test kullanıcısı ile yapın; yalnızca TCP testi başarılı olsa bile giriş başarısız olabilir.
+- **SSH host key değişti hatası:** Cihaz bilerek değiştirildiyse veya yeniden anahtarlandıysa Cihazlar ekranındaki **SSH host key sıfırla** işlemiyle (API: `DELETE /api/devices/{id}/host-key`) kayıtlı anahtarı sıfırlayın. Beklenmeyen bir değişiklik araya girme (MITM) belirtisi olabilir.
+- **RADIUS girişleri reddediliyor:** Sunucu `Message-Authenticator` göndermelidir (Blast-RADIUS koruması); eski FreeRADIUS / yamasız NPS sürümlerini güncelleyin.
+- **2FA e-postası gitmiyor:** SMTP TLS sertifikası doğrulanır; kurum içi CA kullanılıyorsa CA sertifikasını backend'e tanıtmanız gerekir (bkz. `docker-compose.yml` içindeki `SSL_CERT_FILE` notu).
+- **Webhook kaydedilemiyor:** Webhook adresleri `https://` olmalıdır.
 - **Eski Cisco 2960X / IOS 15.x SSH bağlantı hatası:** Cihaz kaydında **"Legacy SSH algoritmalarını etkinleştir"** seçeneğini işaretleyin (backend konteyneri Legacy SHA1 KEX / `ssh-rsa` destekli `paramiko 3.5.x` ile derlenmiştir).
 - **Güncelleme sonrası tarayıcıda eski arayüz görünmesi:** Tarayıcıda **Ctrl + Shift + R** (hard refresh) yaparak Nginx önbelleğini temizleyin.
