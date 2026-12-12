@@ -1183,3 +1183,51 @@ def test_protect_port_resolves_canonical_name(client):
     assert off.status_code == 200
     ports2 = client.get(f"/api/devices/{dev}/ports?refresh=true", headers=a).json()["ports"]
     assert not next(p for p in ports2 if p["name"] == target["name"])["is_protected"]
+
+
+@pytest.mark.parametrize("cmd", ["show tech-support", "show tech", "show tech-support | include password"])
+def test_show_tech_support_needs_unmask(cmd):
+    from app.services.cli_policy import evaluate_cli_command
+
+    assert evaluate_cli_command(cmd, "read", can_unmask=False)[0] is False
+    assert evaluate_cli_command(cmd, "read", can_unmask=True)[0] is True
+
+
+ROUND4_ACCEPT = [
+    ["banner motd ^", "WARNING", "Do not attempt unauthorized access", "Clear your session > SIEM", "end", "^"],
+    ["flow exporter FE1", "destination 10.1.1.5", "source Vlan10", "exit"],
+    ["monitor session 1 type erspan-source", "source interface Gi1/0/1"],
+    ["policy-map QOS", "class VOICE", "priority percent 10", "exit", "exit"],
+    ["key chain OSPF", "key 1", "key-string abc123", "exit", "exit"],
+    ["interface Gi1/0/5", "description x", "exit", "interface Gi1/0/6", "shutdown"],
+    ["do show run | include (Gi|Te)"],
+]
+ROUND4_REJECT = [
+    ["banner motd ^", "reload"],  # unterminated banner
+    ["banner motd ^Unauthorized^", "reload"],
+    ["banner motd ^", "x", "^", "reload"],
+    ["source bootflash:x.tcl"],
+    ["source script.tcl"],
+    ["source"],
+    ["interface Gi1/0/1", "interface Gi1/0/2", "exit", "exit", "more system:running-config"],
+    ["ip route 0 0 1.1.1.1"],
+    ["bash"],
+    ["vsh"],
+    ["feature bash-shell"],
+    ["do sh run | i x|redirect x"],
+    ["do sh run | i x|tee flash:y"],
+]
+
+
+@pytest.mark.parametrize("body", ROUND4_ACCEPT)
+def test_round4_config_bodies_accepted(body):
+    from app.services.cli_policy import evaluate_config_commands
+
+    assert evaluate_config_commands(body) is None
+
+
+@pytest.mark.parametrize("body", ROUND4_REJECT)
+def test_round4_config_bodies_rejected(body):
+    from app.services.cli_policy import evaluate_config_commands
+
+    assert evaluate_config_commands(body) is not None

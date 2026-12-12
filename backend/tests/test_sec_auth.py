@@ -552,7 +552,7 @@ def test_turkish_case_matching_is_python_side_and_consistent(client):
     from app.schemas.user import normalize_username
 
     assert normalize_username("GÖKHAN") == normalize_username("gÖkhan") == normalize_username("GÖKHAN")
-    assert normalize_username("İ") != normalize_username("I")  # dotted capital I is not ASCII I
+    assert normalize_username("İ") == normalize_username("I") == normalize_username("ı")  # Turkish i forms: one identity
     assert normalize_username("e\u0301") == normalize_username("\u00e9")  # NFC: decomposed == composed
     admin_h = _admin_headers(client)
     base = f"çağrı{uuid.uuid4().hex[:6]}"
@@ -563,7 +563,7 @@ def test_turkish_case_matching_is_python_side_and_consistent(client):
               "password": GOOD_PW, "role": "read_only"},
     )
     assert r.status_code == 201, r.text
-    assert _login(client, base.upper().replace("I", "I"), GOOD_PW).status_code in (200, 401)
+    assert _login(client, base.upper(), GOOD_PW).status_code == 200  # ÇAĞRI… matches çağrı…
     assert _login(client, base.replace("ç", "Ç"), GOOD_PW).status_code == 200
     dup = client.post(
         "/api/users",
@@ -665,4 +665,21 @@ def test_username_compatibility_forms_fold_to_the_same_identity():
 
     assert normalize_username("ａdmin") == normalize_username("ADMIN") == "admin"
     assert validate_username("gökhan.yılmaz") == "gökhan.yılmaz"
-    assert normalize_username("admın") != normalize_username("admin")
+    assert normalize_username("admın") == normalize_username("admin")  # look-alike cannot be a second account
+
+
+def test_username_turkish_case_variants_are_one_identity():
+    from app.schemas.user import normalize_username
+
+    assert normalize_username("GÖKHAN.YILMAZ") == normalize_username("gökhan.yılmaz")
+    assert normalize_username("İsmail.Çelik") == normalize_username("ismail.çelik")
+
+
+def test_short_password_error_is_the_turkish_policy_message():
+    from pydantic import ValidationError
+
+    from app.schemas.user import UserCreate
+
+    with pytest.raises(ValidationError) as exc:
+        UserCreate(username="yeni.kullanici", email="a@example.com", password="Kisa1!", role="read_only")
+    assert "en az 10 karakter" in str(exc.value)

@@ -96,7 +96,6 @@ _DANGEROUS_SEQUENCES: list[tuple[int, tuple[str, ...], str]] = [
     # target-group, class/clock, switchport, source-interface ...). Exact-token rules use the full word length.
     (3, ("rmdir",), "Dosya sistemi komutu (rmdir) engellendi."),
     (3, ("move",), "Dosya taşıma (move) komutu engellendi."),
-    (6, ("source",), "Betik çalıştırma (source) komutu engellendi."),
     (4, ("load",), "Dosya yükleme (load) komutu engellendi."),
     (4, ("echo",), "Exec komutu (echo) engellendi."),
     (3, ("tar",), "Arşiv komutu (tar) engellendi."),
@@ -111,7 +110,22 @@ _DANGEROUS_SEQUENCES: list[tuple[int, tuple[str, ...], str]] = [
     (2, ("write", "network"), "Konfigürasyonu ağa yazma (write network) engellendi."),
     (2, ("clear",), "Exec komutu (clear) konfigürasyon modunda çalıştırılamaz."),
     (3, ("cli", "alias"), "Alias tanımı (cli alias) engellendi."),
+    (4, ("bash",), "Sistem kabuğu (bash) engellendi."),
+    (3, ("vsh",), "Sistem kabuğu (vsh) engellendi."),
+    (4, ("feature", "bash-shell"), "Sistem kabuğu (feature bash-shell) engellendi."),
 ]
+_NESTED_OPENERS = ("class", "key", "address-family")  # open a level below an already open sub-mode
+
+
+def _is_script_source(toks: list[str]) -> bool:
+    """NX-OS `source <file>` runs a script; `source Vlan10` / `source interface ...` are sub-mode config."""
+    if not toks or toks[0] != "source":
+        return False
+    if len(toks) == 1:
+        return True
+    if toks[1] in ("interface", "vlan", "ip", "ipv6"):
+        return False
+    return ":" in toks[1] or "." in toks[1] or "/" in toks[1] and not toks[1][:1].isalpha()
 _END_WORDS = ("end", "abort", "quit")  # leave config mode: the rest of a body would run in privileged exec
 
 # Sub-mode tracking for multi-line bodies. `exit` at global level leaves config mode and would run the
@@ -215,6 +229,8 @@ def _check_dangerous_tokens(toks: list[str]) -> str | None:
 
 
 def _v4_int(tok: str) -> int | None:
+    if tok.isdigit() and len(tok) <= 10:
+        return int(tok) if int(tok) <= 0xFFFFFFFF else None  # `ip route 0 0 x` short form: fail closed
     parts = tok.split(".")
     if len(parts) != 4 or not all(p.isdigit() and len(p) <= 3 for p in parts):
         return None
@@ -283,6 +299,8 @@ def _filter_error(kw: str, arg: str) -> str | None:
     # NX-OS chains pipes (`| cut`, `| sscp`, `| vsh`, `| tee` ...), so any spaced pipe is refused.
     if re.search(r"\s\||\|\s|\|$|^\|", arg):
         return "Pipe filtresinde ikinci bir '|' (zincirleme pipe) kullanılamaz; regex alternatifi için boşluksuz 'a|b' yazın."
+    if re.search(r"\|(red|tee|app)", arg, re.IGNORECASE):
+        return "Pipe filtresinde redirect/tee/append kullanılamaz."
     return None
 
 
@@ -370,7 +388,12 @@ def check_config_line(line: str, can_unmask: bool = False) -> str | None:
             return f"Güvenlik Politikası Engeli: {reason}"
     toks = _tokens(collapsed)
     if len(toks) == 1 and toks[0] in _END_WORDS:
-        return "Güvenlik Politikası Engeli: Config modundan çıkış komutları (end/abort/quit) kullanılamaz."
+        return (
+            "Güvenlik Politikası Engeli: Config modundan çıkış komutları (end/abort/quit) kullanılamaz. "
+            "Bu satırı silin; sistem gövde bitince config modundan kendisi çıkar."
+        )
+    if _is_script_source(toks):
+        return "Güvenlik Politikası Engeli: Betik çalıştırma (source <dosya>) komutu engellendi."
     if len(toks) >= 3 and _is_prefix_of(toks[0], "switch", 2) and _is_prefix_of(toks[2], "renumber", 3):
         return "Güvenlik Politikası Engeli: Stack üye numarası değiştirme (switch N renumber) engellendi."
     redirect = _redirect_error(collapsed, toks)
@@ -384,23 +407,51 @@ def check_config_line(line: str, can_unmask: bool = False) -> str | None:
     return None
 
 
+def _banner_delimiter(line: str) -> str | None:
+    """`banner <type> <delim>...` opening a multi-line body: returns the delimiter, else None."""
+    parts = line.strip().split(None, 2)
+    if len(parts) < 3 or not _is_prefix_of(parts[0].lower(), "banner", 3):
+        return None
+    delim, rest = parts[2][0], parts[2][1:]
+    return None if delim in rest else delim
+
+
 def evaluate_config_commands(commands: list[str], can_unmask: bool = False) -> str | None:
     """Evaluate an explicit list of config lines (one line each); returns block reason or None."""
     depth = 0  # sub-modes opened and not yet exited within this body
+    banner_delim: str | None = None
     for ln in commands:
+        if banner_delim is not None:
+            # Banner body is text on the device, not commands: only the character-level check applies.
+            try:
+                assert_safe_line(ln)
+            except UnsafeCommandError as exc:
+                return f"Güvenlik Politikası Engeli: {exc}"
+            if banner_delim in ln:
+                banner_delim = None
+            continue
         reason = check_config_line(ln, can_unmask)
         if reason:
             return reason
+        banner_delim = _banner_delimiter(ln)
+        if banner_delim is not None:
+            depth = 0
+            continue
         toks = ln.lower().split()
         if _is_exit(toks):
             if depth <= 0:
                 return (
                     "Güvenlik Politikası Engeli: Bu gövdede açık bir alt mod (interface/vlan/router ...) yokken "
-                    "'exit' config modundan çıkarır; sonraki satırlar ayrıcalıklı exec'te çalışırdı."
+                    "'exit' config modundan çıkarır; sonraki satırlar ayrıcalıklı exec'te çalışırdı. "
+                    "Bu 'exit' satırını silin; alt moddan çıkmak için gerekli değildir."
                 )
             depth -= 1
         elif _enters_submode(toks):
-            depth += 1
+            # A top-level opener replaces whatever sub-mode was open (IOS walks back up by itself);
+            # only class / key N / address-family nest one level below an open sub-mode.
+            depth = min(depth + 1, 2) if (toks[0] in _NESTED_OPENERS and depth >= 1) else 1
+    if banner_delim is not None:
+        return "Güvenlik Politikası Engeli: Banner metni kapatma karakteriyle bitirilmelidir."
     return None
 
 

@@ -35,6 +35,7 @@ from app.services.alert_service import collect_health_and_evaluate
 from app.services.backup_service import backup_all_online_devices
 from app.services.command_safety import UnsafeCommandError
 from app.services.host_key_service import HostKeyError
+from redis.exceptions import ConnectionError as RedisConnectionError
 from app.services.seed import seed_initial_data
 from app.services.settings_service import get_backup_settings
 
@@ -156,6 +157,14 @@ def create_app() -> FastAPI:
     @app.exception_handler(UnsafeCommandError)
     async def _unsafe_command_handler(_: Request, exc: UnsafeCommandError):
         return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(RedisConnectionError)
+    async def _redis_down_handler(_: Request, __: RedisConnectionError):
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Oturum deposuna (Redis) ulaşılamıyor; lütfen biraz sonra tekrar deneyin."},
+            headers={"Retry-After": "10"},
+        )
 
     @app.exception_handler(HostKeyError)
     async def _host_key_handler(_: Request, __: HostKeyError):

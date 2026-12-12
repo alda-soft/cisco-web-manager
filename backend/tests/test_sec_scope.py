@@ -766,3 +766,19 @@ def test_compliance_rules_update_is_audited(client):
     assert res.status_code == 200
     audits = client.get("/api/logs/audit?action=compliance_rules_update", headers=admin).json()
     assert audits
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["access-list 10 remark key servers", " 10 remark secret lab", " neighbor 1.1.1.1 description ISP key account"],
+)
+def test_masker_keeps_inline_remark_and_description_text(line):
+    from app.core.security import mask_cisco_config
+
+    assert mask_cisco_config(line) == line
+
+
+def test_masker_still_masks_neighbor_password():
+    from app.core.security import mask_cisco_config
+
+    assert "S3cr3tVal9" not in mask_cisco_config(" neighbor 1.1.1.1 password S3cr3tVal9")

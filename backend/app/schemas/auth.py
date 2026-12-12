@@ -45,6 +45,6 @@ class LoginResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1)
-    new_password: str = Field(..., min_length=10, max_length=128)
+    new_password: str = Field(..., max_length=128)
 
     _check_password = field_validator("new_password")(validate_password_strength)

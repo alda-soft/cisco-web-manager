@@ -244,7 +244,12 @@ def _lead(seg: str) -> tuple[str, str, str]:
     return seg[:end], body, (body.split(None, 1)[0].lower() if body.strip() else "")
 
 
+_FREE_INLINE = re.compile(r"^(?:neighbor\s+\S+|access-list\s+\S+|\d+)\s+(?:remark|desc\w*)\b", re.IGNORECASE)
+
+
 def _is_free_text(tok: str, body: str) -> bool:
+    if _FREE_INLINE.match(body):
+        return True  # `neighbor X description ...`, `access-list N remark ...`, `10 remark ...`
     return tok in _FREE_TOKENS or (len(tok) >= 4 and "description".startswith(tok)) or bool(_FREE_SNMP.match(body))
 
 

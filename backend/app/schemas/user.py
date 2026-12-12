@@ -27,7 +27,10 @@ _FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 def normalize_username(value: str) -> str:
     """Canonical form for case-insensitive username comparison (NFKC + casefold; identical on every DB dialect)."""
-    return unicodedata.normalize("NFKC", value.strip()).casefold()
+    folded = unicodedata.normalize("NFKC", value.strip()).casefold()
+    # Turkish: "İ".casefold() is "i" + U+0307 and "I" folds to "i", never to "ı"; fold both onto "i"
+    # so GÖKHAN.YILMAZ / gökhan.yılmaz and İsmail / ismail are one identity. Stored names are unchanged.
+    return folded.replace("\u0307", "").replace("ı", "i")
 
 
 def validate_username(value: str) -> str:
@@ -45,7 +48,7 @@ class UserCreate(BaseModel):
     username: str = Field(..., min_length=2, max_length=100)
     email: str = Field(..., min_length=5, max_length=255, pattern=EMAIL_PATTERN)
     full_name: str = Field(default="", max_length=200)
-    password: str = Field(..., min_length=10, max_length=128)
+    password: str = Field(..., max_length=128)
     role: str = Field(default="read_only")
     two_factor_enabled: bool = False
     restrict_devices: bool = False
@@ -61,7 +64,7 @@ class UserUpdate(BaseModel):
     role: str | None = None
     is_active: bool | None = None
     two_factor_enabled: bool | None = None
-    password: str | None = Field(default=None, min_length=10, max_length=128)
+    password: str | None = Field(default=None, max_length=128)
     restrict_devices: bool | None = None
     allowed_device_ids: list[int] | None = None
 

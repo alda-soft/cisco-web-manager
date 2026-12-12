@@ -739,8 +739,14 @@ def update_device(
             if not secrets_replaced:
                 for field in ("ip_address", "ssh_port", "driver_mode", "device_type", "legacy_ssh"):
                     new_val = getattr(payload, field)
-                    if new_val is not None and new_val != getattr(device, field):
-                        _require_credential_rights(current_user)
+                    if new_val is not None and new_val != getattr(device, field) and not _can_manage_credentials(current_user):
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=(
+                                "Bu cihaz bir credential profiline veya kayıtlı parolaya bağlı; adres/port/driver "
+                                "değişikliği için credential yönetimi yetkisi gerekir ya da aynı istekte yeni parolayı da girin."
+                            ),
+                        )
 
     old_host, old_port = device.ip_address, device.ssh_port
 
