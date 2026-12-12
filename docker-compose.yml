@@ -8,6 +8,10 @@ services:
       POSTGRES_DB: cisco_web_manager
       POSTGRES_USER: cwm_user
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    # Resmi postgres imajı root olarak başlayıp postgres kullanıcısına geçer
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -22,11 +26,17 @@ services:
     restart: unless-stopped
     environment:
       TZ: Europe/Istanbul
-    command: redis-server --appendonly yes
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
+    # Parola argv yerine ortam değişkeninden okunur (REDIS_PASSWORD URL-güvenli olmalı: hex önerilir)
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    # Resmi redis imajı root olarak başlayıp redis kullanıcısına geçer
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -45,14 +55,18 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-production}
       DEBUG: "false"
       DATABASE_URL: postgresql+psycopg://cwm_user:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/cisco_web_manager
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}@redis:6379/0
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY must be set in .env}
       VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:?VAULT_MASTER_KEY must be set in .env}
+      VAULT_MASTER_KEY_OLD: ${VAULT_MASTER_KEY_OLD:-}
+      SSH_HOST_KEY_POLICY: ${SSH_HOST_KEY_POLICY:-tofu}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://localhost}
       INIT_ADMIN_USERNAME: ${INIT_ADMIN_USERNAME:-admin}
       INIT_ADMIN_PASSWORD: ${INIT_ADMIN_PASSWORD:?INIT_ADMIN_PASSWORD must be set in .env}
       INIT_ADMIN_EMAIL: ${INIT_ADMIN_EMAIL:-admin@corp.local}
       SEED_DEMO_DATA: ${SEED_DEMO_DATA:-false}
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
       interval: 15s
@@ -66,6 +80,10 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    # nginx root olarak başlar (80/443 bind, worker'ları nginx kullanıcısına düşürür)
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, CHOWN, SETGID, SETUID]
     volumes:
       - ./certs:/etc/nginx/certs:ro
     ports:
