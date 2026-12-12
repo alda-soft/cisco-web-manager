@@ -21,6 +21,10 @@ class BaseStateStore(ABC):
         pass
 
     @abstractmethod
+    def set_json_if_exists(self, key: str, value: dict[str, Any], ttl_seconds: int) -> bool:
+        """Atomically overwrite an EXISTING key (refreshing its TTL); returns False, writing nothing, if it is gone."""
+
+    @abstractmethod
     def delete(self, key: str) -> None:
         pass
 
@@ -92,6 +96,14 @@ class InMemoryStateStore(BaseStateStore):
                 return None
             return json.loads(entry[1])
 
+    def set_json_if_exists(self, key: str, value: dict[str, Any], ttl_seconds: int) -> bool:
+        with self._mu:
+            self._purge_expired()
+            if key not in self._data:
+                return False
+            self._data[key] = (time.time() + ttl_seconds, json.dumps(value))
+            return True
+
     def delete(self, key: str) -> None:
         with self._mu:
             self._data.pop(key, None)
@@ -138,6 +150,10 @@ class RedisStateStore(BaseStateStore):
         if not raw:
             return None
         return json.loads(raw)
+
+    def set_json_if_exists(self, key: str, value: dict[str, Any], ttl_seconds: int) -> bool:
+        # SET ... XX EX: only writes when the key exists; redis-py returns True on success, None when skipped
+        return bool(self._client.set(key, json.dumps(value), ex=ttl_seconds, xx=True))
 
     def delete(self, key: str) -> None:
         self._client.delete(key)

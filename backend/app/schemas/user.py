@@ -1,5 +1,6 @@
 from datetime import datetime
 import re
+import unicodedata
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -20,6 +21,26 @@ def validate_password_strength(value: str | None) -> str | None:
     return value
 
 
+# Control, format (zero-width, bidi override, soft hyphen), surrogate, private-use, unassigned, line/paragraph separators.
+_FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+
+def normalize_username(value: str) -> str:
+    """Canonical form for case-insensitive username comparison (NFKC + casefold; identical on every DB dialect)."""
+    return unicodedata.normalize("NFKC", value.strip()).casefold()
+
+
+def validate_username(value: str) -> str:
+    """Usernames: 2-100 characters, any Unicode letters/punctuation, no control characters, no edge whitespace."""
+    if value != value.strip():
+        raise ValueError("Kullanıcı adının başında/sonunda boşluk olamaz.")
+    if any(unicodedata.category(ch) in _FORBIDDEN_CATEGORIES for ch in value):
+        raise ValueError("Kullanıcı adı kontrol veya görünmez biçimlendirme karakteri içeremez.")
+    if not 2 <= len(value) <= 100:
+        raise ValueError("Kullanıcı adı 2-100 karakter olmalıdır.")
+    return value
+
+
 class UserCreate(BaseModel):
     username: str = Field(..., min_length=2, max_length=100)
     email: str = Field(..., min_length=5, max_length=255, pattern=EMAIL_PATTERN)
@@ -30,6 +51,7 @@ class UserCreate(BaseModel):
     restrict_devices: bool = False
     allowed_device_ids: list[int] = Field(default_factory=list)
 
+    _check_username = field_validator("username")(validate_username)
     _check_password = field_validator("password")(validate_password_strength)
 
 

@@ -1,15 +1,22 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_client_ip, require_permission, revoke_user_sessions
+from app.api.deps import (
+    bearer_scheme,
+    find_users_ci,
+    get_client_ip,
+    require_permission,
+    revoke_user_sessions,
+)
 from app.config import get_settings
 from app.core.rbac import ROLE_LABELS, Permission, Role
-from app.core.security import hash_password
+from app.core.security import decode_access_token, hash_password
 from app.database import get_db
 from app.models.device import Device
 from app.models.user import User
-from app.schemas.user import UserCreate, UserDeviceScopeUpdate, UserOut, UserUpdate
+from app.schemas.user import UserCreate, UserDeviceScopeUpdate, UserOut, UserUpdate, normalize_username
 from app.services.logging_service import log_audit
 from app.services.scope_service import get_user_device_scope, set_user_device_scope
 from app.services.settings_service import get_security_settings
@@ -18,7 +25,7 @@ router = APIRouter(prefix="/api/users", tags=["User & RBAC Management"])
 
 
 def _is_break_glass(u: User) -> bool:
-    return u.auth_source == "local" and u.username.strip().lower() == get_settings().INIT_ADMIN_USERNAME.strip().lower()
+    return u.auth_source == "local" and normalize_username(u.username) == normalize_username(get_settings().INIT_ADMIN_USERNAME)
 
 
 def _other_active_super_admins(db: Session, user: User) -> int:
@@ -132,7 +139,7 @@ def create_user(
 ):
     if payload.role not in [r.value for r in Role]:
         raise HTTPException(status_code=400, detail="Geçersiz rol.")
-    if db.scalar(select(User).where(func.lower(User.username) == payload.username.strip().lower())):
+    if find_users_ci(db, payload.username):
         raise HTTPException(status_code=400, detail="Bu kullanıcı adı zaten kayıtlı.")
 
     user = User(
@@ -182,6 +189,7 @@ def update_user(
     user_id: int,
     payload: UserUpdate,
     request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     current_user: User = Depends(require_permission(Permission.MANAGE_USERS)),
     db: Session = Depends(get_db),
 ):
@@ -227,7 +235,14 @@ def update_user(
         or not user.is_active
         or user.role != before["role"]
     ):
-        revoke_user_sessions(user.id)
+        # Own password change keeps the caller's current session (same as /auth/change-password)
+        keep_sid = None
+        if user.id == current_user.id and credentials:
+            try:
+                keep_sid = decode_access_token(credentials.credentials).get("sid")
+            except Exception:
+                keep_sid = None
+        revoke_user_sessions(user.id, keep_sid=keep_sid)
 
     if payload.restrict_devices is not None or payload.allowed_device_ids is not None:
         cur_restricted, cur_ids = get_user_device_scope(db, user)

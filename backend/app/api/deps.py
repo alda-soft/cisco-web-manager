@@ -6,6 +6,7 @@ from time import sleep, time
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -14,6 +15,7 @@ from app.core.security import decode_access_token
 from app.core.store import get_state_store
 from app.database import get_db
 from app.models.user import User
+from app.schemas.user import normalize_username
 from app.services.scope_service import assert_device_access
 from app.services.settings_service import get_security_settings
 
@@ -58,8 +60,14 @@ def store_lock(name: str, ttl_seconds: int = 15, wait_seconds: float = 3.0) -> I
         store.release_lock(key)
 
 
-def register_session(user_id: int, sid: str) -> None:
-    """Record a session id in the per-user index so every session of a user can be revoked."""
+def register_session(
+    user_id: int, sid: str, session_data: dict | None = None, session_ttl_seconds: int | None = None
+) -> None:
+    """Record a session id in the per-user index so every session of a user can be revoked.
+
+    When session_data is given the session record itself is written here, AFTER the index entry and under the
+    same lock revoke_user_sessions takes, so a concurrent revoke can never leave a live session missing from the index.
+    """
     store = get_state_store()
     with store_lock(f"sessions:{user_id}"):
         index_key = f"user_sessions:{user_id}"
@@ -73,6 +81,8 @@ def register_session(user_id: int, sid: str) -> None:
             {"sids": live[-50:]},
             ttl_seconds=get_settings().ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         )
+        if session_data is not None and session_ttl_seconds is not None:
+            store.set_json(f"session:{sid}", session_data, ttl_seconds=session_ttl_seconds)
 
 
 def revoke_user_sessions(user_id: int, keep_sid: str | None = None) -> None:
@@ -92,6 +102,15 @@ def revoke_user_sessions(user_id: int, keep_sid: str | None = None) -> None:
             )
         else:
             store.delete(index_key)
+
+
+def find_users_ci(db: Session, username: str) -> list[User]:
+    """Case-insensitive username lookup done in Python (NFC + casefold), so SQLite and PostgreSQL agree on Turkish/Unicode names."""
+    target = normalize_username(username)
+    ids = [uid for uid, name in db.execute(select(User.id, User.username)).all() if normalize_username(name) == target]
+    if not ids:
+        return []
+    return list(db.scalars(select(User).where(User.id.in_(ids)).order_by(User.id)).all())
 
 
 def throttle_check(scope: str, key: str, limit: int) -> None:
@@ -168,12 +187,16 @@ def get_current_user(
             detail="Geçersiz oturum anahtarı.",
         )
 
-    # Refresh sliding idle window
-    store.set_json(
+    # Refresh sliding idle window; touch-if-exists so a session revoked after the read above is never recreated
+    if not store.set_json_if_exists(
         session_key,
         {"uid": user_id, "last_seen": int(time())},
         ttl_seconds=sec_settings.idle_timeout_minutes * 60,
-    )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Oturum zaman aşımına uğradı veya sonlandırıldı. Lütfen tekrar giriş yapın.",
+        )
 
     user = db.get(User, user_id)
     if not user or not user.is_active:

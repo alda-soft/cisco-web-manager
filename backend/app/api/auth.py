@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 import hmac
 import logging
 import secrets
@@ -6,11 +7,12 @@ from time import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import func, select, update
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
     bearer_scheme,
+    find_users_ci as _find_users_ci,
     get_client_ip,
     get_current_user,
     register_session,
@@ -35,6 +37,7 @@ from app.core.security import (
 from app.core.store import get_state_store
 from app.database import get_db
 from app.models.user import User
+from app.schemas.user import normalize_username
 from app.schemas.auth import (
     ChangePasswordRequest,
     LoginRequest,
@@ -87,17 +90,16 @@ def _dummy_verify(password: str) -> None:
 
 
 def _is_break_glass(auth_source: str, username: str) -> bool:
-    return auth_source == "local" and username.strip().lower() == get_settings().INIT_ADMIN_USERNAME.strip().lower()
+    return auth_source == "local" and normalize_username(username) == normalize_username(get_settings().INIT_ADMIN_USERNAME)
 
 
 def _external_name(raw: str) -> str:
-    return raw.strip().split("\\")[-1].split("@")[0].strip().lower()
+    return normalize_username(raw.strip().split("\\")[-1].split("@")[0])
 
 
-def _find_users_ci(db: Session, username: str) -> list[User]:
-    return list(
-        db.scalars(select(User).where(func.lower(User.username) == username.strip().lower()).order_by(User.id)).all()
-    )
+def _user_throttle_key(source: str, name: str) -> str:
+    """Throttle/lock keys never embed the raw username (could carry ':' or other separators): hash it."""
+    return f"{source}:{hashlib.sha256(name.encode('utf-8')).hexdigest()[:32]}"
 
 
 def _register_failure(
@@ -114,7 +116,7 @@ def _register_failure(
     break_glass = row is not None and _is_break_glass(row.auth_source, row.username)
     throttle_hit("ip", ip, THROTTLE_WINDOW_SECONDS)
     if not break_glass and not _is_break_glass(source, name):
-        throttle_hit("user", f"{source}:{name}", THROTTLE_WINDOW_SECONDS)
+        throttle_hit("user", _user_throttle_key(source, name), THROTTLE_WINDOW_SECONDS)
     if row is None:
         return False
     db.execute(
@@ -300,13 +302,13 @@ def _build_user_profile(user: User) -> UserProfile:
 
 def _issue_session_response(db: Session, user: User, idle_minutes: int) -> LoginResponse:
     token, sid = create_access_token(subject=user.username, role=user.role, user_id=user.id)
-    store = get_state_store()
-    store.set_json(
-        f"session:{sid}",
-        {"uid": user.id, "last_seen": int(time())},
-        ttl_seconds=idle_minutes * 60,
+    # Index first, then write the session, both under the per-user sessions lock (see register_session)
+    register_session(
+        user.id,
+        sid,
+        session_data={"uid": user.id, "last_seen": int(time())},
+        session_ttl_seconds=idle_minutes * 60,
     )
-    register_session(user.id, sid)
     user.last_login_at = datetime.now(timezone.utc)
     user.failed_login_attempts = 0
     user.locked_until = None
@@ -329,14 +331,14 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
 
     user: User | None = None
     source = payload.auth_source
-    lookup_name = payload.username.strip().lower() if source == "local" else _external_name(payload.username)
+    lookup_name = normalize_username(payload.username) if source == "local" else _external_name(payload.username)
     if not lookup_name:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=GENERIC_LOGIN_ERROR)
 
     # Throttle before any credential check (break-glass admin is only throttled per IP, never locked per account)
     throttle_check("ip", ip, IP_FAIL_LIMIT)
     if not _is_break_glass(source, lookup_name):
-        throttle_check("user", f"{source}:{lookup_name}", USER_FAIL_LIMIT)
+        throttle_check("user", _user_throttle_key(source, lookup_name), USER_FAIL_LIMIT)
 
     if source == "radius":
         existing_rows = _find_users_ci(db, lookup_name)
@@ -640,7 +642,7 @@ def verify_2fa(payload: Verify2FARequest, request: Request, db: Session = Depend
         # Branch 1: RADIUS Access-Challenge OTP Verification
         if challenge.get("type") == "radius":
             r_name = _external_name(challenge["username"])
-            throttle_check("user", f"radius:{r_name}", USER_FAIL_LIMIT)
+            throttle_check("user", _user_throttle_key("radius", r_name), USER_FAIL_LIMIT)
             r_row = next((r for r in _find_users_ci(db, r_name) if r.auth_source == "radius"), None)
             if r_row:
                 _raise_if_locked(db, r_row, ip, now)
@@ -726,7 +728,7 @@ def verify_2fa(payload: Verify2FARequest, request: Request, db: Session = Depend
                     db,
                     ip=ip,
                     source=user.auth_source,
-                    name=user.username.lower(),
+                    name=normalize_username(user.username),
                     row=user,
                     sec_cfg=sec_cfg,
                     now=now,

@@ -1,13 +1,15 @@
 from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 
-from app.schemas.user import validate_password_strength
+from app.schemas.user import validate_password_strength, validate_username
 
 
 class LoginRequest(BaseModel):
-    username: str = Field(..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9._@\\ -]+$")
+    username: str = Field(..., min_length=2, max_length=100)
     password: str = Field(..., min_length=1, max_length=200)
     auth_source: str = Field(default="local", pattern="^(local|ad|radius)$")
+
+    _check_username = field_validator("username")(validate_username)
 
 
 class Verify2FARequest(BaseModel):

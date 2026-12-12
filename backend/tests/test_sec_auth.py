@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import os
+import secrets
 import struct
 import tempfile
 import uuid
@@ -147,7 +148,7 @@ def test_local_login_is_case_insensitive_without_duplicates(client):
 
 _GOOD = dict(
     ENVIRONMENT="production",
-    JWT_SECRET_KEY="a" * 40,
+    JWT_SECRET_KEY=secrets.token_hex(32),
     VAULT_MASTER_KEY="",
     INIT_ADMIN_PASSWORD="Real-Admin-Pass-2026",
     SEED_DEMO_DATA=False,
@@ -176,6 +177,16 @@ def test_startup_guard_accepts_good_production_config():
         {"VAULT_MASTER_KEY": "not-a-fernet-key"},
         {"INIT_ADMIN_PASSWORD": "Admin123!"},
         {"INIT_ADMIN_PASSWORD": "CHANGE_ME_STRONG_ADMIN_PASSWORD"},
+        {"JWT_SECRET_KEY": "a" * 32},
+        {"JWT_SECRET_KEY": "secret" * 6},
+        {"JWT_SECRET_KEY": "ab" * 20},
+        {"INIT_ADMIN_PASSWORD": "password"},
+        {"INIT_ADMIN_PASSWORD": "admin"},
+        {"INIT_ADMIN_PASSWORD": ""},
+        {"INIT_ADMIN_PASSWORD": "alllowercaseletters"},
+        {"REDIS_URL": "redis://redis:6379/0"},
+        {"REDIS_URL": "redis://:@redis:6379/0"},
+        {"REDIS_URL": "redis://:CHANGE_ME_REDIS@redis:6379/0"},
         {"SEED_DEMO_DATA": True},
         {"ENVIRONMENT": "staging", "SEED_DEMO_DATA": True},
     ],
@@ -183,6 +194,21 @@ def test_startup_guard_accepts_good_production_config():
 def test_startup_guard_rejects_bad_values(override):
     with pytest.raises(RuntimeError):
         validate_startup_settings(_settings(**override))
+
+
+def test_startup_guard_accepts_installer_generated_values():
+    for _ in range(200):
+        validate_startup_settings(
+            _settings(
+                JWT_SECRET_KEY=secrets.token_hex(32),
+                INIT_ADMIN_PASSWORD="Cwm!" + secrets.token_urlsafe(11)[:14],
+                REDIS_URL=f"redis://:{secrets.token_hex(32)}@redis:6379/0",
+            )
+        )
+    # 9 distinct characters is the boundary: refused; 10 is accepted
+    with pytest.raises(RuntimeError):
+        validate_startup_settings(_settings(JWT_SECRET_KEY="0123456789abcdef"[:9] * 5))
+    validate_startup_settings(_settings(JWT_SECRET_KEY="0123456789abcdef"[:10] * 4))
 
 
 def test_startup_guard_skips_development_and_prod_hides_docs():
@@ -239,8 +265,10 @@ def test_ip_throttle_returns_429_and_username_charset(client):
     codes = [_login(client, f"ghost{i}", "nope").status_code for i in range(auth_api.IP_FAIL_LIMIT)]
     assert set(codes) == {401}
     assert _login(client, "ghost-final", "nope").status_code == 429
-    assert _login(client, "=cmd|' /C calc'!A0", "x").status_code == 422
+    # the ASCII charset was dropped (it locked out e.g. gökhan.yılmaz); only control chars / edge spaces / length are refused
     assert _login(client, "a" * 101, "x").status_code == 422
+    for bad in ("bad\nname", "bad\x00name", "bad\x7fname", " lead", "trail ", "x"):
+        assert _login(client, bad, "x").status_code == 422, repr(bad)
 
 
 def test_break_glass_admin_is_not_account_lockable(client):
@@ -489,3 +517,152 @@ def test_last_active_super_admin_cannot_be_removed():
         db.add(User(username="second", email="b@x.y", role="super_admin", auth_source="local", is_active=True))
         db.commit()
         _guard_admin_removal(db, only, actor, "silme")  # now allowed
+
+
+# --- username charset / Unicode handling ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["gökhan.yılmaz", "çağrı.yılmaz", "o'brien", "ali+test", "İsmail Öz"])
+def test_unicode_and_punctuated_usernames_can_be_created_and_log_in(client, name):
+    admin_h = _admin_headers(client)
+    name = f"{name}{uuid.uuid4().hex[:4]}"
+    r = client.post(
+        "/api/users",
+        headers=admin_h,
+        json={"username": name, "email": f"{uuid.uuid4().hex[:8]}@corp.local", "password": GOOD_PW, "role": "read_only"},
+    )
+    assert r.status_code == 201, r.text
+    assert _login(client, name, GOOD_PW).status_code == 200
+    assert _login(client, name, "wrong-password").status_code == 401
+    assert _login(client, "=cmd|' /C calc'!A0", "x").status_code == 401  # formula-looking name is just an unknown user
+
+
+def test_create_user_applies_same_username_rule_as_login(client):
+    admin_h = _admin_headers(client)
+    for bad in ("bad\nname", " lead", "trail ", "x", "a" * 101):
+        r = client.post(
+            "/api/users",
+            headers=admin_h,
+            json={"username": bad, "email": "u@corp.local", "password": GOOD_PW, "role": "read_only"},
+        )
+        assert r.status_code == 422, repr(bad)
+
+
+def test_turkish_case_matching_is_python_side_and_consistent(client):
+    from app.schemas.user import normalize_username
+
+    assert normalize_username("GÖKHAN") == normalize_username("gÖkhan") == normalize_username("GÖKHAN")
+    assert normalize_username("İ") != normalize_username("I")  # dotted capital I is not ASCII I
+    assert normalize_username("e\u0301") == normalize_username("\u00e9")  # NFC: decomposed == composed
+    admin_h = _admin_headers(client)
+    base = f"çağrı{uuid.uuid4().hex[:6]}"
+    r = client.post(
+        "/api/users",
+        headers=admin_h,
+        json={"username": base, "email": f"{base}@corp.local".replace("ç", "c").replace("ğ", "g").replace("ı", "i"),
+              "password": GOOD_PW, "role": "read_only"},
+    )
+    assert r.status_code == 201, r.text
+    assert _login(client, base.upper().replace("I", "I"), GOOD_PW).status_code in (200, 401)
+    assert _login(client, base.replace("ç", "Ç"), GOOD_PW).status_code == 200
+    dup = client.post(
+        "/api/users",
+        headers=admin_h,
+        json={"username": base.replace("ç", "Ç"), "email": "dup@corp.local", "password": GOOD_PW, "role": "read_only"},
+    )
+    assert dup.status_code == 400
+
+
+def test_throttle_key_does_not_embed_raw_username():
+    key = auth_api._user_throttle_key("local", "evil:name\\x")
+    assert key.startswith("local:") and "evil" not in key and key.count(":") == 1
+    assert auth_api._user_throttle_key("local", "a") != auth_api._user_throttle_key("local", "b")
+
+
+# --- session revoke races ----------------------------------------------------------------------------------
+
+
+def test_store_set_json_if_exists_semantics():
+    from app.core.store import InMemoryStateStore
+
+    s = InMemoryStateStore()
+    assert s.set_json_if_exists("k", {"a": 1}, 60) is False
+    assert s.get_json("k") is None
+    s.set_json("k", {"a": 1}, 60)
+    assert s.set_json_if_exists("k", {"a": 2}, 60) is True
+    assert s.get_json("k") == {"a": 2}
+    s.delete("k")
+    assert s.set_json_if_exists("k", {"a": 3}, 60) is False
+    assert s.get_json("k") is None
+
+
+def test_revoke_between_read_and_refresh_does_not_resurrect_session(client, monkeypatch):
+    from app.api import deps
+
+    admin_h = _admin_headers(client)
+    name, uid = _create_user(client, admin_h)
+    tok = _login(client, name, GOOD_PW).json()["access_token"]
+    sid = decode_access_token(tok)["sid"]
+    store = get_state_store()
+    assert store.get_json(f"session:{sid}")
+
+    real_get = store.get_json
+    fired = {"n": 0}
+
+    def get_then_revoke(key):
+        value = real_get(key)
+        if key == f"session:{sid}" and not fired["n"]:
+            fired["n"] = 1
+            deps.revoke_user_sessions(uid)  # revoke lands after the read, before the idle-timer refresh
+        return value
+
+    monkeypatch.setattr(store, "get_json", get_then_revoke)
+    assert client.get("/api/auth/me", headers=_bearer(tok)).status_code == 401
+    monkeypatch.undo()
+    assert fired["n"] == 1
+    assert store.get_json(f"session:{sid}") is None
+    assert client.get("/api/auth/me", headers=_bearer(tok)).status_code == 401
+
+
+def test_login_session_is_indexed_and_revocable(client):
+    admin_h = _admin_headers(client)
+    name, uid = _create_user(client, admin_h)
+    tok = _login(client, name, GOOD_PW).json()["access_token"]
+    sid = decode_access_token(tok)["sid"]
+    store = get_state_store()
+    assert sid in store.get_json(f"user_sessions:{uid}")["sids"]
+    from app.api.deps import revoke_user_sessions
+
+    revoke_user_sessions(uid)
+    assert store.get_json(f"session:{sid}") is None
+    assert client.get("/api/auth/me", headers=_bearer(tok)).status_code == 401
+
+
+def test_admin_self_password_update_keeps_current_session_only(client):
+    admin_h = _admin_headers(client)
+    name, uid = _create_user(client, admin_h, role="super_admin")
+    t1 = _login(client, name, GOOD_PW).json()["access_token"]
+    t2 = _login(client, name, GOOD_PW).json()["access_token"]
+    r = client.put(f"/api/users/{uid}", headers=_bearer(t1), json={"password": "N3w-Str0ng-Passw0rd"})
+    assert r.status_code == 200, r.text
+    assert client.get("/api/auth/me", headers=_bearer(t1)).status_code == 200
+    assert client.get("/api/auth/me", headers=_bearer(t2)).status_code == 401
+    # another admin resetting the password still kills every session of the target
+    assert client.put(f"/api/users/{uid}", headers=admin_h, json={"password": "An0ther-Str0ng-Pw"}).status_code == 200
+    assert client.get("/api/auth/me", headers=_bearer(t1)).status_code == 401
+
+
+@pytest.mark.parametrize("name", ["adm​in", "admin\xad", "‮nimda", "a\x85b", "ab c"])
+def test_username_rejects_invisible_and_format_characters(name):
+    from app.schemas.user import validate_username
+
+    with pytest.raises(ValueError):
+        validate_username(name)
+
+
+def test_username_compatibility_forms_fold_to_the_same_identity():
+    from app.schemas.user import normalize_username, validate_username
+
+    assert normalize_username("ａdmin") == normalize_username("ADMIN") == "admin"
+    assert validate_username("gökhan.yılmaz") == "gökhan.yılmaz"
+    assert normalize_username("admın") != normalize_username("admin")
