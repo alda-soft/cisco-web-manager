@@ -97,15 +97,17 @@ def search_mac_or_ip(
     if not has_permission(current_user.role, Permission.MANAGE_DEVICES):
         if store.incr(f"ratelimit:finder:{current_user.id}", 60) > _SEARCH_RATE_LIMIT:
             raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Çok sık arama yapıldı; lütfen bir dakika bekleyin.")
-    if not store.acquire_lock("scan:finder", _SEARCH_LOCK_TTL):
+    # One scan per user: different helpdesk users searching at the same time must not block each other.
+    lock_key = f"scan:finder:{current_user.id}"
+    if not store.acquire_lock(lock_key, _SEARCH_LOCK_TTL):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Başka bir port arama taraması çalışıyor; birkaç saniye sonra tekrar deneyin.",
+            detail="Önceki port arama taramanız hâlâ çalışıyor; birkaç saniye sonra tekrar deneyin.",
         )
     try:
         response = _run_finder_search(db, allowed_ids, raw_q, lower_q, hex_q, include_uplinks, start)
     finally:
-        store.release_lock("scan:finder")
+        store.release_lock(lock_key)
     store.set_json(cache_key, response.model_dump(mode="json"), ttl_seconds=_SEARCH_CACHE_TTL)
     return response
 

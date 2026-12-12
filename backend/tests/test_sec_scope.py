@@ -146,6 +146,138 @@ def test_masker_leaves_plain_lines():
     assert mask_cisco_config(text) == text
 
 
+X = "S3cr3tCanary"
+
+# (line, masked-prefix-that-must-stay-readable). The value X must disappear from the output.
+MUST_MASK = [
+    # abbreviations
+    ("ena sec X", None), ("usern bob priv 15 sec X", None), ("snmp-server comm X rw", None),
+    ("tacacs-server k X", None), ("neighbor 1.1.1.1 pass X", None),
+    # prefixed
+    ("no enable secret X", "no enable secret"), ("default enable secret X", "default enable secret"),
+    ("do enable secret X", "do enable secret"), ("no username bob secret X", "no username bob"),
+    ("no snmp-server community X", "no snmp-server community"),
+    # diff-prefixed
+    ("+enable secret 0 X", "+enable secret"), ("-username bob secret 0 X", "-username bob"),
+    ("< enable password X", "< enable password"), ("> enable password X", "> enable password"),
+    # full forms
+    ("ip ftp password X", None), ("ip ftp password 7 X", None), ("ip http client password X", None),
+    (" server-private 1.1.1.1 key X", None), (" mpls ldp neighbor 1.1.1.1 password X", None),
+    (" ip msdp password peer 1.1.1.1 X", None), ("cts sxp default password X", None),
+    ("cts credentials id sw1 password X", None),
+    (" bind authenticate root-dn cn=a,dc=b password 0 X", None),
+    ("ap dot1x username u password 0 X", None), ("ap mgmtuser username a password 0 X secret 0 X", None),
+    ("pac key X", None), ("ip rsvp authentication key X", None), (" passphrase X", None),
+    ("license smart trust idtoken X", None),
+    # show-output forms
+    ("Community name: X", "Community name:"), ("VTP Password: X", "VTP Password:"),
+    ('Authentication text, string "X"', "Authentication text, string"),
+    # already masked today
+    ("enable secret 5 X", None), ("username bob secret 9 X", None), ("snmp-server community X RO 10", None),
+    ("snmp-server host 10.0.0.1 version 2c X", "snmp-server host 10.0.0.1 version 2c"),
+    ("  key-string 7 X", None), ("tacacs-server host 10.0.0.5 key 7 X", None), (" key 7 X", None),
+    ("Komut: enable secret X", "Komut:"), ("Komut: username bob secret X; no snmp-server community Y", None),
+]
+
+MUST_MASK += [
+    # B1: audit summaries join commands with "; " -- bare and generic rules apply after the separator too
+    ("Audit: line vty 0 4; password X", "Audit:"), ("Güvenli CLI (Config Modu): radius server R1; key X", "Güvenli CLI (Config Modu):"),
+    ("line con 0; password 7 X", None), ("key chain K; key 1; key-string X", None),
+    ("interface Dot11Radio0; wpa-psk ascii 0 X", None), ("crypto keyring K; pre-shared-key address 1.1.1.1 key X", None),
+    ("router isis; isis password X", None), ("wlan W; security wpa psk set-key ascii 0 X", None),
+    ("Güvenli CLI (Config Modu): line vty 0 4; password X; login", None),
+    ("Güvenli CLI (Config Modu): line vty 0 4; token key X; login", None),
+    # B2a: `show running-config linenum`
+    ("   45 :  password 7 X", "   45 :  password"), ("47 :  key 7 X", "47 :  key"), ("48 :   key-string X", "48 :   key-string"),
+    ("49 :  secret 9 X", "49 :  secret"), ("50 :  wpa-psk ascii 0 X", "50 :  wpa-psk"), ("51 :  server-key X", "51 :  server-key"),
+    ("52 :  pre-shared-key X", "52 :  pre-shared-key"), ("56 :  domain-password X", "56 :  domain-password"),
+    ("57 :  isis password X", "57 :  isis password"), ("12 : enable secret 5 X", "12 : enable secret"),
+    ("13 : username bob privilege 15 secret 9 X", "13 : username bob"),
+    # S4: command-log / syslog forms
+    ("%PARSER-5-CFGLOG_LOGGEDCMD: User:admin  logged command:username bob secret X", "%PARSER-5-CFGLOG_LOGGEDCMD: User:admin  logged command:"),
+    ("CMD: 'enable secret X' 10:00:00 UTC", "CMD: 'enable secret"),
+    # S5
+    ("   key-octet-string 7 X cryptographic-algorithm AES_128_CMAC", None), (" ip pim hello-authentication ah-md5 3 X", None),
+    (' action 3.0 cli command "snmp-server community X RW"', ' action 3.0 cli command "snmp-server community'),
+    (" set session-key inbound ah 256 X", None), (" set session-key outbound esp 256 cipher X authenticator T", None),
+    (" dot11 wep-key 1 X", None), ("crypto pki export x pkcs12 tftp: password X", "crypto pki export x pkcs12 tftp:"),
+]
+
+
+def test_masker_hides_secret_everywhere_with_a_secret_param_set():
+    # S5 second secret of the pair must go as well
+    out = mask_cisco_config(" set session-key outbound esp 256 cipher " + X + " authenticator TTT9")
+    assert "TTT9" not in out and X not in out, out
+
+
+@pytest.mark.parametrize("text,leak", [
+    ("show run | include banner|password\nbanner motd ^C\n password 7 " + X + "\n key 7 " + X + "\ntoken key " + X, X),
+    ("banner motd ^C\n password 7 " + X, X),
+    ("banner motd ^C\n" + "\n".join("hello world" for _ in range(40)) + "\npassword 7 " + X, X),
+    ("banner motd ^C\nline vty 0 4\n password 7 " + X, X),
+])
+def test_masker_unterminated_banner_does_not_relax_masking(text, leak):
+    assert leak not in mask_cisco_config(text)
+
+
+MUST_NOT_ALTER = [
+    "description Note: password reset kiosk", " description secret lab uplink",
+    "Contact: secret service desk", "remark password policy applies", " name PASSWORD-VLAN",
+    "key chain OSPF-KEYS", " key 1", "service password-encryption", "no service password-encryption",
+    "aaa authentication login default group tacacs+ local", "ip ssh version 2",
+    "crypto key generate rsa modulus 2048", "snmp-server enable traps",
+    " description Note: enable secret rotated; password: none", "snmp-server contact password: ask desk",
+]
+MUST_NOT_ALTER += [
+    "Güvenli CLI (Config Modu): line vty 0 4; login", "Güvenli CLI (Config Modu): radius server R1; exit",
+    " 45 :  description lab uplink", "CMD: 'show version' 10:00:00 UTC", ' action 1.0 cli command "enable"',
+]
+
+
+@pytest.mark.parametrize("template,keep", MUST_MASK)
+def test_masker_value_hidden_and_idempotent(template, keep):
+    line = template.replace("X", X)
+    out = mask_cisco_config(line)
+    assert X not in out, out
+    assert "********" in out, out
+    if keep:
+        assert out.startswith(keep), out
+    assert mask_cisco_config(out) == out  # idempotent
+
+
+@pytest.mark.parametrize("line", MUST_NOT_ALTER)
+def test_masker_leaves_free_text_and_structure(line):
+    assert mask_cisco_config(line) == line
+
+
+def test_masker_banner_body_not_masked_but_commands_after_are():
+    text = "banner motd ^C\nContact: secret service desk\npassword policy applies\n^C\nenable secret 5 " + X
+    out = mask_cisco_config(text)
+    assert "Contact: secret service desk" in out and "password policy applies" in out
+    assert X not in out
+
+
+def test_masker_keeps_structure_of_masked_lines():
+    assert mask_cisco_config("snmp-server community " + X + " RO 10") == "snmp-server community ******** RO 10"
+    out = mask_cisco_config("ntp authentication-key 1 md5 " + X + " 7")
+    assert out.startswith("ntp authentication-key 1 md5") and out.count("********") == 1 and X not in out
+    assert mask_cisco_config("key chain K\n key 1\n  key-string " + X) == "key chain K\n key 1\n  key-string ********"
+
+
+def test_masker_pathological_input_is_bounded():
+    cases = {
+        "single line 300KB of ': '": "a: " * 100000,
+        "75 lines of 4000B with ~1300 segments": "\n".join("ab: " * 1000 for _ in range(75)),
+        "7000 lines with 15 segments": "\n".join("a: " * 15 + "z" for _ in range(7000)),
+        "trigger-heavy segments": "\n".join("sec: pas: key: " * 5 + "enable" for _ in range(2000)),
+    }
+    for name, text in cases.items():
+        started = time.perf_counter()
+        mask_cisco_config(text)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 3.0, f"{name}: {elapsed:.2f}s"
+
+
 def test_masker_pem_and_pki_blocks():
     text = "\n".join(
         [
@@ -184,6 +316,148 @@ def test_masker_long_line_is_fast():
     started = time.perf_counter()
     mask_cisco_config(nasty + "\n" + "x" * 3000 + " password " * 300)
     assert time.perf_counter() - started < 1.0
+
+
+# ---------------------------------------------------------------- settings test buttons
+
+def test_failure_category_from_exception_type():
+    import smtplib
+    import socket
+    import ssl
+
+    from app.api.settings import _failure_category as cat
+
+    assert cat(socket.gaierror(8, "nodename nor servname")) == "DNS/ana makine adı bulunamadı"
+    assert cat(ConnectionRefusedError("x")) == "bağlantı reddedildi"
+    assert cat(socket.timeout("x")) == "zaman aşımı"
+    assert cat(ssl.SSLCertVerificationError("x")) == "TLS/sertifika doğrulaması başarısız"
+    assert cat(smtplib.SMTPAuthenticationError(535, b"bad")) == "kimlik doğrulama reddedildi"
+    assert cat(ValueError("x")) == "diğer"
+    assert cat("LDAPBindError: invalidCredentials") == "kimlik doğrulama reddedildi"
+    assert cat("LDAPSocketReceiveError: timed out") == "zaman aşımı"
+    try:  # wrapped cause is found through the chain
+        try:
+            raise ConnectionRefusedError("inner")
+        except OSError as inner:
+            raise RuntimeError("outer") from inner
+    except RuntimeError as outer:
+        assert cat(outer) == "bağlantı reddedildi"
+
+
+def test_settings_test_buttons_return_category_and_log_warning(client, caplog):
+    import logging
+    import socket
+
+    h = _login(client, "admin", "Admin123!")
+    caplog.set_level(logging.WARNING, logger="cisco_web_manager.settings")
+    ad = {"ad": {"enabled": True, "server_url": "ldap://127.0.0.1:1", "verify_cert": True}}
+    res = client.post("/api/settings/test-ad", headers=h, json=ad).json()
+    assert res["success"] is False
+    assert "bağlantı reddedildi" in res["message"] and "Errno" not in res["message"] and "127.0.0.1" not in res["message"]
+    res = client.post("/api/settings/test-smtp", headers=h, json={
+        "smtp": {"enabled": True, "host": "127.0.0.1", "port": 1, "use_tls": False}, "to_email": "a@b.example",
+    }).json()
+    assert res["success"] is False and "bağlantı reddedildi" in res["message"] and "Errno" not in res["message"]
+    res = client.post("/api/settings/test-radius", headers=h, json={
+        "radius": {"enabled": True, "server_host": "127.0.0.1", "server_port": 1, "shared_secret": "s3cret-canary",
+                   "timeout_seconds": 2},
+        "test_username": "u", "test_password": "p",
+    }).json()
+    assert res["success"] is False and "Neden:" in res["message"] and "s3cret-canary" not in res["message"]
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) >= 3 and any("Errno" in r.getMessage() or "refused" in r.getMessage().lower() for r in warnings)
+
+    # reachability-only AD test must say so
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        ad["ad"]["server_url"] = f"ldap://127.0.0.1:{srv.getsockname()[1]}"
+        res = client.post("/api/settings/test-ad", headers=h, json=ad).json()
+    assert res["success"] is True and "yalnızca TCP" in res["message"] and "test kullanıcısı" in res["message"]
+
+
+# ---------------------------------------------------------------- pre-change snapshot reason
+
+@pytest.mark.parametrize(
+    "exc,reason",
+    [
+        ("hostkey", "SSH host key değişmiş veya bilinmiyor"),
+        ("auth", "kimlik doğrulama başarısız"),
+        ("timeout", "zaman aşımı"),
+        ("refused", "cihaza ulaşılamıyor"),
+        ("other", "diğer"),
+    ],
+)
+def test_pre_change_snapshot_failure_names_reason(monkeypatch, exc, reason):
+    from fastapi import HTTPException
+    from netmiko.exceptions import NetmikoAuthenticationException, NetmikoTimeoutException
+
+    from app.services import port_service
+    from app.services.host_key_service import HostKeyError
+
+    errors = {
+        "hostkey": HostKeyError("fingerprint SHA256:LEAKME changed"),
+        "auth": NetmikoAuthenticationException("LEAKME bad password"),
+        "timeout": NetmikoTimeoutException("LEAKME timed out"),
+        "refused": ConnectionRefusedError("LEAKME"),
+        "other": RuntimeError("LEAKME"),
+    }
+
+    class _Db:
+        def rollback(self):
+            pass
+
+    class _Dev:
+        id = 1
+        hostname = "sw1"
+
+    class _Settings:
+        pre_change_snapshot = True
+
+    def boom(*a, **k):
+        raise errors[exc]
+
+    monkeypatch.setattr(port_service, "get_backup_settings", lambda db: _Settings())
+    monkeypatch.setattr(port_service, "create_device_backup", boom)
+    monkeypatch.setattr(port_service, "log_audit", lambda *a, **k: None)
+    with pytest.raises(HTTPException) as info:
+        port_service.take_pre_change_snapshot(
+            _Db(), _Dev(), username="u", user_id=1, role="helpdesk", client_ip="127.0.0.1", note="n"
+        )
+    assert info.value.status_code == 503
+    assert info.value.detail.startswith("Değişiklik öncesi yapılandırma yedeği alınamadı")
+    assert info.value.detail.endswith(f"Neden: {reason}.")
+    assert "LEAKME" not in info.value.detail
+
+
+# ---------------------------------------------------------------- finder lock is per user
+
+def test_finder_scan_lock_is_per_user(client, monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.api import finder
+
+    admin = _login(client, "admin", "Admin123!")
+    _, h1 = _make_user(client, admin, "helpdesk")
+    _, h2 = _make_user(client, admin, "helpdesk")
+    seen = {}
+
+    def fake_search(db, allowed_ids, raw_q, lower_q, hex_q, include_uplinks, start):
+        if raw_q.startswith("outer"):
+            seen["other_user"] = client.get("/api/finder/search", params={"q": "inner-other"}, headers=h2)
+            seen["same_user"] = client.get("/api/finder/search", params={"q": "inner-same"}, headers=h1)
+        return finder.FinderResponse(
+            query=raw_q, normalized_query="", scanned_devices=0, skipped_offline=0, duration_ms=1,
+            total_matches=0, matches=[], checked_at=datetime.now(timezone.utc),
+        )
+
+    monkeypatch.setattr(finder, "_run_finder_search", fake_search)
+    res = client.get("/api/finder/search", params={"q": f"outer-{uuid.uuid4().hex[:6]}"}, headers=h1)
+    assert res.status_code == 200, res.text
+    assert seen["other_user"].status_code == 200, seen["other_user"].text  # a second user is not blocked
+    assert seen["same_user"].status_code == 429  # the same user still is
+    res = client.get("/api/finder/search", params={"q": f"after-{uuid.uuid4().hex[:6]}"}, headers=h1)
+    assert res.status_code == 200  # lock released
 
 
 # ---------------------------------------------------------------- logs

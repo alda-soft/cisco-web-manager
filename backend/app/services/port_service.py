@@ -1,7 +1,9 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import re
+import socket
 from fastapi import HTTPException, status
+from netmiko.exceptions import NetmikoAuthenticationException, NetmikoTimeoutException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -21,6 +23,7 @@ from app.schemas.port import (
 )
 from app.services.backup_service import create_device_backup
 from app.services.command_safety import UnsafeCommandError, assert_safe_line
+from app.services.host_key_service import HostKeyError
 from app.services.logging_service import log_audit, log_command
 from app.services.settings_service import get_backup_settings, get_security_settings
 
@@ -35,6 +38,23 @@ def _sanitize_description(desc: str) -> str:
         return assert_safe_line(cleaned)
     except UnsafeCommandError as exc:
         raise HTTPException(status_code=422, detail=f"Geçersiz açıklama: {exc}")
+
+
+def _snapshot_failure_reason(exc: BaseException) -> str:
+    """Coarse reason for a failed pre-change snapshot, from the exception type only (never its text)."""
+    seen = 0
+    while exc is not None and seen < 6:
+        if isinstance(exc, HostKeyError):
+            return "SSH host key değişmiş veya bilinmiyor"
+        if isinstance(exc, NetmikoAuthenticationException):
+            return "kimlik doğrulama başarısız"
+        if isinstance(exc, (NetmikoTimeoutException, TimeoutError, socket.timeout)):
+            return "zaman aşımı"
+        if isinstance(exc, OSError):  # refused, unreachable, DNS failure
+            return "cihaza ulaşılamıyor"
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return "diğer"
 
 
 def take_pre_change_snapshot(
@@ -81,7 +101,10 @@ def take_pre_change_snapshot(
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Değişiklik öncesi yapılandırma yedeği alınamadı; güvenlik nedeniyle işlem iptal edildi.",
+            detail=(
+                "Değişiklik öncesi yapılandırma yedeği alınamadı; güvenlik nedeniyle işlem iptal edildi. "
+                f"Neden: {_snapshot_failure_reason(exc)}."
+            ),
         )
 
 

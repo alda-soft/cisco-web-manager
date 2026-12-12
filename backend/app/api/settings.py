@@ -96,6 +96,67 @@ class TestRadiusResponse(BaseModel):
     attributes: list[str] = Field(default_factory=list)
 
 
+# Coarse failure categories for the "test connection" buttons. Derived from the exception TYPE only:
+# raw exception text and server banners never reach the response (they are logged at WARNING instead).
+_CAT_DNS = "DNS/ana makine adı bulunamadı"
+_CAT_REFUSED = "bağlantı reddedildi"
+_CAT_TIMEOUT = "zaman aşımı"
+_CAT_TLS = "TLS/sertifika doğrulaması başarısız"
+_CAT_AUTH = "kimlik doğrulama reddedildi"
+_CAT_SECRET = "Shared Secret hatalı veya yanıt yok"
+_CAT_OTHER = "diğer"
+
+_CATEGORY_BY_TYPE_NAME = {
+    "LDAPInvalidCredentialsResult": _CAT_AUTH,
+    "LDAPBindError": _CAT_AUTH,
+    "LDAPStartTLSError": _CAT_TLS,
+    "LDAPSSLConfigurationError": _CAT_TLS,
+    "LDAPSSLNotSupportedError": _CAT_TLS,
+    "LDAPCertificateError": _CAT_TLS,
+    "LDAPSocketReceiveError": _CAT_TIMEOUT,
+    "SSLCertVerificationError": _CAT_TLS,
+    "SSLError": _CAT_TLS,
+    "SMTPAuthenticationError": _CAT_AUTH,
+    "gaierror": _CAT_DNS,
+    "ConnectionRefusedError": _CAT_REFUSED,
+    "TimeoutError": _CAT_TIMEOUT,
+    "timeout": _CAT_TIMEOUT,
+}
+
+
+def _failure_category(exc: BaseException | str | None) -> str:
+    """Map an exception (or just its class name, as ldap_auth reports it) to a coarse category."""
+    if isinstance(exc, str):
+        return _CATEGORY_BY_TYPE_NAME.get(exc.split(":", 1)[0].strip(), _CAT_OTHER)
+    seen = 0
+    while exc is not None and seen < 6:
+        if isinstance(exc, smtplib.SMTPAuthenticationError):
+            return _CAT_AUTH
+        if isinstance(exc, socket.gaierror):
+            return _CAT_DNS
+        if isinstance(exc, ConnectionRefusedError):
+            return _CAT_REFUSED
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            return _CAT_TIMEOUT
+        if isinstance(exc, ssl.SSLError):
+            return _CAT_TLS
+        named = _CATEGORY_BY_TYPE_NAME.get(type(exc).__name__)
+        if named:
+            return named
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return _CAT_OTHER
+
+
+def _radius_failure_category(res) -> str:
+    # authenticate_radius_user only returns text, not the exception; its own fixed prefixes tell timeout from the rest
+    if res.status == "reject":
+        return _CAT_AUTH
+    if "yanıt vermedi" in (res.error or ""):
+        return _CAT_SECRET  # a wrong shared secret makes servers drop the request silently, so it looks like no reply
+    return _CAT_OTHER
+
+
 def _extract_group_cn(dn: str) -> str:
     first = dn.split(",")[0].strip()
     if first.lower().startswith("cn="):
@@ -172,12 +233,12 @@ def test_ad_connection(
                 email=res.email,
                 groups=short_groups,
             )
-        logger.info("AD test failed: %s", res.error)
-        return TestAdResponse(
-            success=False,
-            message=f"AD doğrulaması başarısız: {res.internal_error or res.error or 'bilinmeyen hata'}"[:300],
-            latency_ms=elapsed,
-        )
+        logger.warning("AD test failed: %s", res.internal_error or res.error)
+        if res.internal_error:  # technical failure: category only, never the raw exception text
+            message = f"AD doğrulaması başarısız. Neden: {_failure_category(res.internal_error)}."
+        else:  # application-owned message (e.g. no authorised group)
+            message = f"AD doğrulaması başarısız: {res.error or 'bilinmeyen hata'}"[:300]
+        return TestAdResponse(success=False, message=message, latency_ms=elapsed)
 
     # Otherwise perform TCP + TLS/port reachability test
     try:
@@ -192,13 +253,18 @@ def test_ad_connection(
         elapsed = max(1, int((time.perf_counter() - started) * 1000))
         return TestAdResponse(
             success=True,
-            message=f"AD sunucusuna TCP erişimi başarılı: {host}:{port} ({elapsed} ms). Rol/grup eşleştirmesini doğrulamak için test kullanıcısı girip tekrar test edebilirsiniz.",
+            message=(
+                f"AD sunucusuna yalnızca TCP erişimi test edildi: {host}:{port} ({elapsed} ms). "
+                "StartTLS/bind ve rol eşleştirmesi doğrulanmadı; oturum açmanın çalıştığını görmek için test kullanıcısı girip tekrar test edin."
+            ),
             latency_ms=elapsed,
         )
     except Exception as exc:
         elapsed = max(1, int((time.perf_counter() - started) * 1000))
-        logger.info("AD reachability test failed: %s", exc)
-        return TestAdResponse(success=False, message="AD sunucusuna bağlanılamadı.", latency_ms=elapsed)
+        logger.warning("AD reachability test failed: %s: %s", type(exc).__name__, exc)
+        return TestAdResponse(
+            success=False, message=f"AD sunucusuna bağlanılamadı. Neden: {_failure_category(exc)}.", latency_ms=elapsed
+        )
 
 
 @router.post("/test-smtp", response_model=TestSmtpResponse)
@@ -258,8 +324,10 @@ def test_smtp_connection(
         )
     except Exception as exc:
         elapsed = max(1, int((time.perf_counter() - started) * 1000))
-        logger.info("SMTP test failed (%s:%s): %s", host, cfg.port, exc)
-        return TestSmtpResponse(success=False, message="SMTP bağlantı / gönderim hatası.", latency_ms=elapsed)
+        logger.warning("SMTP test failed (%s:%s): %s: %s", host, cfg.port, type(exc).__name__, exc)
+        return TestSmtpResponse(
+            success=False, message=f"SMTP bağlantı / gönderim hatası. Neden: {_failure_category(exc)}.", latency_ms=elapsed
+        )
 
 
 @router.post("/test-radius", response_model=TestRadiusResponse)
@@ -315,10 +383,10 @@ def test_radius_connection(
             challenge_state=res.state_hex,
             attributes=res.attributes,
         )
-    logger.info("RADIUS test failed (status=%s): %s", res.status, res.error)
+    logger.warning("RADIUS test failed (status=%s): %s", res.status, res.error)
     return TestRadiusResponse(
         success=False,
         status="error",
-        message="RADIUS doğrulaması başarısız.",
+        message=f"RADIUS doğrulaması başarısız. Neden: {_radius_failure_category(res)}.",
         latency_ms=elapsed,
     )
