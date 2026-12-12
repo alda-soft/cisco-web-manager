@@ -7,7 +7,7 @@ class AdSettings(BaseModel):
     domain: str = "corp.local"
     base_dn: str = "DC=corp,DC=local"
     use_ssl: bool = True
-    verify_cert: bool = False
+    verify_cert: bool = True
     group_role_mapping: dict[str, str] = Field(
         default_factory=lambda: {
             "SG_NetAdmins": "super_admin",

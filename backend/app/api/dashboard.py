@@ -13,7 +13,7 @@ from app.models.log import AuditLog, AuthLog
 from app.models.user import User
 from app.schemas.log import AuditLogOut
 from app.services.alert_service import get_cached_health_overview
-from app.services.scope_service import get_allowed_device_ids
+from app.services.scope_service import get_allowed_device_ids, log_scope_clause
 
 router = APIRouter(prefix="/api/dashboard", tags=["Dashboard"])
 
@@ -47,25 +47,31 @@ def get_dashboard_summary(
 
     protected_ports = db.scalar(pp_stmt) or 0
     active_alerts = db.scalar(alert_stmt) or 0
-    changes_24h = db.scalar(select(func.count(AuditLog.id)).where(AuditLog.created_at >= since_24h)) or 0
+    audit_clause = log_scope_clause(db, current_user, AuditLog)
+    auth_clause = log_scope_clause(db, current_user, AuthLog)
+
+    def _audit_where(stmt):
+        return stmt if audit_clause is None else stmt.where(audit_clause)
+
+    changes_24h = db.scalar(_audit_where(select(func.count(AuditLog.id)).where(AuditLog.created_at >= since_24h))) or 0
     blocked_24h = (
         db.scalar(
-            select(func.count(AuditLog.id)).where(
-                AuditLog.created_at >= since_24h,
-                AuditLog.status == "blocked",
+            _audit_where(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.created_at >= since_24h,
+                    AuditLog.status == "blocked",
+                )
             )
         )
         or 0
     )
-    failed_logins_24h = (
-        db.scalar(
-            select(func.count(AuthLog.id)).where(
-                AuthLog.created_at >= since_24h,
-                AuthLog.success.is_(False),
-            )
-        )
-        or 0
+    failed_stmt = select(func.count(AuthLog.id)).where(
+        AuthLog.created_at >= since_24h,
+        AuthLog.success.is_(False),
     )
+    if auth_clause is not None:
+        failed_stmt = failed_stmt.where(auth_clause)
+    failed_logins_24h = db.scalar(failed_stmt) or 0
 
     locations: dict[str, dict[str, int]] = {}
     for d in all_devices:
@@ -76,7 +82,7 @@ def get_dashboard_summary(
         elif d.status == "offline":
             loc["offline"] += 1
 
-    recent_audits = db.scalars(select(AuditLog).order_by(desc(AuditLog.created_at)).limit(10)).all()
+    recent_audits = db.scalars(_audit_where(select(AuditLog)).order_by(desc(AuditLog.created_at)).limit(10)).all()
     health_overview = get_cached_health_overview(db)
     health_devices = [
         d.model_dump()

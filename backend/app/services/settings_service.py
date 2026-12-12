@@ -1,4 +1,5 @@
 import json
+import logging
 from typing import Any
 from sqlalchemy.orm import Session
 
@@ -14,6 +15,23 @@ from app.schemas.settings import (
     SmtpSettings,
     SyslogSettings,
 )
+
+
+logger = logging.getLogger("cisco_web_manager.settings")
+
+
+class SecretDecryptError(RuntimeError):
+    """A stored settings secret could not be decrypted (wrong/rotated VAULT_MASTER_KEY)."""
+
+
+def _decrypt_setting(enc: str, label: str) -> str:
+    try:
+        return decrypt_secret(enc)
+    except Exception as exc:
+        logger.error("Stored %s could not be decrypted (check VAULT_MASTER_KEY / VAULT_MASTER_KEY_OLD): %s", label, exc)
+        raise SecretDecryptError(
+            f"Kayıtlı {label} çözülemedi. VAULT_MASTER_KEY değişmiş olabilir; secret'ı ayarlardan yeniden girin."
+        ) from exc
 
 
 def _get_raw(db: Session, key: str) -> dict[str, Any]:
@@ -48,10 +66,7 @@ def get_radius_settings(db: Session, decrypt_secret_value: bool = False) -> Radi
     enc_secret = raw.pop("encrypted_secret", "")
     model = RadiusSettings(**raw)
     if decrypt_secret_value and enc_secret:
-        try:
-            model.shared_secret = decrypt_secret(enc_secret)
-        except Exception:
-            model.shared_secret = ""
+        model.shared_secret = _decrypt_setting(enc_secret, "RADIUS shared secret")
     else:
         model.shared_secret = "********" if enc_secret else ""
     return model
@@ -64,10 +79,7 @@ def get_smtp_settings(db: Session, decrypt_password: bool = False) -> SmtpSettin
     enc_pw = raw.pop("encrypted_password", "")
     model = SmtpSettings(**raw)
     if decrypt_password and enc_pw:
-        try:
-            model.password = decrypt_secret(enc_pw)
-        except Exception:
-            model.password = ""
+        model.password = _decrypt_setting(enc_pw, "SMTP parolası")
     else:
         model.password = "********" if enc_pw else ""
     return model

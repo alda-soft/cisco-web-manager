@@ -1,15 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import hashlib
 import re
 import time
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import require_permission
-from app.core.rbac import Permission
+from app.core.rbac import Permission, has_permission
 from app.core.store import get_state_store
 from app.database import get_db
 from app.drivers.base import normalize_mac
@@ -59,6 +60,17 @@ def _normalize_search_mac(q: str) -> str:
     return "".join(ch for ch in q.lower() if ch in "0123456789abcdef")
 
 
+_SEARCH_CACHE_TTL = 60
+_SEARCH_LOCK_TTL = 90
+_SEARCH_RATE_LIMIT = 20  # uncached fan-out searches per minute for roles that cannot manage devices
+
+
+def _search_cache_key(allowed_ids: set[int] | None, q: str, include_uplinks: bool) -> str:
+    scope = "all" if allowed_ids is None else ",".join(str(i) for i in sorted(allowed_ids))
+    digest = hashlib.sha256(f"{scope}|{q.lower()}|{include_uplinks}".encode("utf-8")).hexdigest()[:32]
+    return f"cache:finder_search:{digest}"
+
+
 @router.get("/search", response_model=FinderResponse)
 def search_mac_or_ip(
     q: str = Query(..., min_length=2, max_length=120, description="MAC adresi, IP adresi veya port açıklaması"),
@@ -75,6 +87,30 @@ def search_mac_or_ip(
     hex_q = _normalize_search_mac(raw_q) if is_mac_like else ""
 
     allowed_ids = get_allowed_device_ids(db, current_user)
+    store = get_state_store()
+    cache_key = _search_cache_key(allowed_ids, raw_q, include_uplinks)
+    cached = store.get_json(cache_key)
+    if cached:
+        return FinderResponse(**cached)
+
+    # Uncached search fans out SSH sessions to every device: rate-limit the lowest roles and single-flight it.
+    if not has_permission(current_user.role, Permission.MANAGE_DEVICES):
+        if store.incr(f"ratelimit:finder:{current_user.id}", 60) > _SEARCH_RATE_LIMIT:
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Çok sık arama yapıldı; lütfen bir dakika bekleyin.")
+    if not store.acquire_lock("scan:finder", _SEARCH_LOCK_TTL):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Başka bir port arama taraması çalışıyor; birkaç saniye sonra tekrar deneyin.",
+        )
+    try:
+        response = _run_finder_search(db, allowed_ids, raw_q, lower_q, hex_q, include_uplinks, start)
+    finally:
+        store.release_lock("scan:finder")
+    store.set_json(cache_key, response.model_dump(mode="json"), ttl_seconds=_SEARCH_CACHE_TTL)
+    return response
+
+
+def _run_finder_search(db: Session, allowed_ids, raw_q: str, lower_q: str, hex_q: str, include_uplinks: bool, start: float) -> FinderResponse:
     stmt = (
         select(Device)
         .options(joinedload(Device.credential_profile), joinedload(Device.protected_ports))

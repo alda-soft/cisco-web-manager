@@ -77,9 +77,9 @@ class DeviceUpdate(BaseModel):
 
 class DeviceConnectionTestRequest(BaseModel):
     ip_address: str
-    ssh_port: int = 22
-    device_type: str = "cisco_ios"
-    driver_mode: str = "netmiko"
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    device_type: str = Field(default="cisco_ios", pattern="^(cisco_ios|cisco_xe|cisco_nxos)$")
+    driver_mode: str = Field(default="netmiko", pattern="^(mock|netmiko)$")
     legacy_ssh: bool = False
     credential_profile_id: int | None = None
     custom_username: str = ""

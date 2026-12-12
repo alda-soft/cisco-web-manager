@@ -5,13 +5,14 @@ import json
 import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import require_permission
+from app.api.deps import get_client_ip, require_permission
+from app.core.csv_safe import csv_safe
 from app.core.rbac import Permission
 from app.core.store import get_state_store
 from app.database import SessionLocal, get_db
@@ -20,11 +21,14 @@ from app.models.backup import ConfigBackup
 from app.models.device import Device
 from app.models.settings import SystemSetting
 from app.models.user import User
-from app.services.scope_service import filter_visible_devices
+from app.services.backup_service import read_config_text
+from app.services.logging_service import log_audit
+from app.services.scope_service import filter_visible_devices, scan_guard
 
 router = APIRouter(prefix="/api/compliance", tags=["Security Compliance & Golden Config"])
 
 _SETTINGS_KEY = "compliance_config"
+_MAX_CONFIG_CHARS = 2_000_000  # cap device-returned text before regex evaluation
 
 
 def _default_rules_meta() -> list[dict[str, Any]]:
@@ -141,15 +145,15 @@ def _load_compliance_config(db: Session) -> dict[str, Any]:
 
 
 def _evaluate_rule(rule_id: str, cfg: str, expected_ntp: str, expected_syslog: str) -> tuple[bool, str]:
-    low = cfg.lower()
+    low = cfg[:_MAX_CONFIG_CHARS].lower()
 
     if rule_id == "ssh_v2_only":
-        ok = bool(re.search(r"^\s*ip\s+ssh\s+version\s+2\b", low, re.MULTILINE))
+        ok = bool(re.search(r"^[ \t]*ip[ \t]+ssh[ \t]+version[ \t]+2\b", low, re.MULTILINE))
         return ok, "ip ssh version 2 aktif." if ok else "ip ssh version 2 bulunamadı."
 
     if rule_id == "no_telnet_vty":
-        has_telnet = bool(re.search(r"transport\s+input[^\n]*\btelnet\b", low))
-        has_ssh = bool(re.search(r"transport\s+input\s+ssh\b", low))
+        has_telnet = bool(re.search(r"transport[ \t]+input[^\n]{0,200}\btelnet\b", low))
+        has_ssh = bool(re.search(r"transport[ \t]+input[ \t]+ssh\b", low))
         if has_telnet:
             return False, "VTY satırında Telnet erişimine izin verilmiş."
         if has_ssh:
@@ -157,8 +161,8 @@ def _evaluate_rule(rule_id: str, cfg: str, expected_ntp: str, expected_syslog: s
         return False, "line vty altında 'transport input ssh' açıkça tanımlı değil."
 
     if rule_id == "no_http_server":
-        has_no_http = bool(re.search(r"^\s*no\s+ip\s+http\s+server\b", low, re.MULTILINE))
-        has_http = bool(re.search(r"^\s*ip\s+http\s+server\b", low, re.MULTILINE))
+        has_no_http = bool(re.search(r"^[ \t]*no[ \t]+ip[ \t]+http[ \t]+server\b", low, re.MULTILINE))
+        has_http = bool(re.search(r"^[ \t]*ip[ \t]+http[ \t]+server\b", low, re.MULTILINE))
         if has_http and not has_no_http:
             return False, "Şifresiz 'ip http server' aktif görünüyor."
         if has_no_http:
@@ -166,22 +170,22 @@ def _evaluate_rule(rule_id: str, cfg: str, expected_ntp: str, expected_syslog: s
         return False, "'no ip http server' açıkça belirtilmemiş."
 
     if rule_id == "service_password_encryption":
-        ok = bool(re.search(r"^\s*service\s+password-encryption\b", low, re.MULTILINE))
+        ok = bool(re.search(r"^[ \t]*service[ \t]+password-encryption\b", low, re.MULTILINE))
         return ok, "service password-encryption aktif." if ok else "service password-encryption eksik."
 
     if rule_id == "aaa_new_model":
-        ok = bool(re.search(r"^\s*aaa\s+new-model\b", low, re.MULTILINE))
+        ok = bool(re.search(r"^[ \t]*aaa[ \t]+new-model\b", low, re.MULTILINE))
         return ok, "aaa new-model aktif." if ok else "aaa new-model tanımlı değil."
 
     if rule_id == "ntp_configured":
-        matches = re.findall(r"^\s*ntp\s+server\s+(\S+)", low, re.MULTILINE)
+        matches = re.findall(r"^[ \t]*ntp[ \t]+server[ \t]+(\S+)", low, re.MULTILINE)
         if matches:
             return True, f"NTP sunucu tanımlı ({', '.join(matches[:2])})."
         return False, f"Hiçbir NTP sunucusu tanımlı değil (önerilen: {expected_ntp})."
 
     if rule_id == "syslog_configured":
-        has_host = bool(re.search(r"^\s*logging\s+(host\s+)?\d+\.\d+\.\d+\.\d+", low, re.MULTILINE))
-        has_ts = bool(re.search(r"^\s*service\s+timestamps\s+log\s+datetime", low, re.MULTILINE))
+        has_host = bool(re.search(r"^[ \t]*logging[ \t]+(host[ \t]+)?\d+\.\d+\.\d+\.\d+", low, re.MULTILINE))
+        has_ts = bool(re.search(r"^[ \t]*service[ \t]+timestamps[ \t]+log[ \t]+datetime", low, re.MULTILINE))
         if has_host and has_ts:
             return True, "Syslog sunucusu ve zaman damgası aktif."
         if not has_host:
@@ -189,18 +193,18 @@ def _evaluate_rule(rule_id: str, cfg: str, expected_ntp: str, expected_syslog: s
         return False, "service timestamps log datetime msec eksik."
 
     if rule_id == "banner_motd":
-        ok = bool(re.search(r"^\s*banner\s+(motd|login)\b", low, re.MULTILINE))
+        ok = bool(re.search(r"^[ \t]*banner[ \t]+(motd|login)\b", low, re.MULTILINE))
         return ok, "Yasal uyarı banner'ı tanımlı." if ok else "banner motd veya banner login bulunamadı."
 
     if rule_id == "bpduguard_default":
         ok = bool(
-            re.search(r"spanning-tree\s+portfast(\s+edge)?\s+bpduguard\s+default", low)
-            or re.search(r"spanning-tree\s+bpduguard\s+enable", low)
+            re.search(r"spanning-tree[ \t]+portfast([ \t]+edge)?[ \t]+bpduguard[ \t]+default", low)
+            or re.search(r"spanning-tree[ \t]+bpduguard[ \t]+enable", low)
         )
         return ok, "BPDU Guard koruması aktif." if ok else "spanning-tree portfast bpduguard default eksik."
 
     if rule_id == "errdisable_recovery":
-        ok = bool(re.search(r"^\s*errdisable\s+recovery\s+cause\b", low, re.MULTILINE))
+        ok = bool(re.search(r"^[ \t]*errdisable[ \t]+recovery[ \t]+cause\b", low, re.MULTILINE))
         return ok, "Otomatik errdisable recovery aktif." if ok else "errdisable recovery cause tanımlı değil."
 
     return True, "OK"
@@ -238,8 +242,9 @@ def _audit_single_device(
                 .order_by(desc(ConfigBackup.created_at))
                 .limit(1)
             )
-            if latest_bk and latest_bk.config_text:
-                config_text = latest_bk.config_text
+            latest_text = read_config_text(latest_bk) if latest_bk else ""
+            if latest_text:
+                config_text = latest_text
                 config_source = "backup"
             elif device.status != "offline":
                 try:
@@ -353,7 +358,8 @@ class ComplianceConfigUpdate(BaseModel):
 @router.put("/rules")
 def update_compliance_rules(
     payload: ComplianceConfigUpdate,
-    _: User = Depends(require_permission(Permission.MANAGE_SETTINGS)),
+    request: Request,
+    current_user: User = Depends(require_permission(Permission.MANAGE_SETTINGS)),
     db: Session = Depends(get_db),
 ):
     data = {
@@ -368,6 +374,17 @@ def update_compliance_rules(
     else:
         row.value_json = json.dumps(data)
     db.commit()
+    log_audit(
+        db,
+        user_id=current_user.id,
+        username=current_user.username,
+        role=current_user.role,
+        ip_address=get_client_ip(request),
+        action="compliance_rules_update",
+        target="compliance_config",
+        after_state=data,
+        summary=f"Uyumluluk kuralları güncellendi (NTP={data['ntp_server']}, Syslog={data['syslog_server']}, devre dışı kural={len(data['disabled_rules'])}).",
+    )
     return {"status": "ok", **data}
 
 
@@ -378,6 +395,14 @@ def run_compliance_audit(
     current_user: User = Depends(require_permission(Permission.VIEW_DEVICES)),
     db: Session = Depends(get_db),
 ):
+    with scan_guard(current_user, "compliance", refresh) as (effective_refresh, notice):
+        result = _run_compliance_audit(location, effective_refresh, current_user, db)
+    if notice:
+        result["notice"] = notice
+    return result
+
+
+def _run_compliance_audit(location: str, refresh: bool, current_user: User, db: Session):
     cfg = _load_compliance_config(db)
     disabled = set(cfg.get("disabled_rules") or [])
     active_rules = [r for r in _default_rules_meta() if r["id"] not in disabled]
@@ -451,21 +476,21 @@ def export_compliance_csv(
     writer = csv.writer(buf, delimiter=";")
     writer.writerow(["Hostname", "IP Adresi", "Lokasyon", "Uyum Skoru (%)", "Kural", "Kategori", "Önem", "Durum", "Detay"])
     for dev in report["devices"]:
+        base = [csv_safe(dev["hostname"]), csv_safe(dev["ip_address"]), csv_safe(dev["location"]), csv_safe(dev["score"])]
         if not dev.get("checks"):
-            writer.writerow([dev["hostname"], dev["ip_address"], dev["location"], dev["score"], "-", "-", "-", "HATA", dev.get("error") or "-"])
+            writer.writerow(base + ["-", "-", "-", "HATA", csv_safe(dev.get("error")) or "-"])
         else:
             for c in dev["checks"]:
-                writer.writerow([
-                    dev["hostname"],
-                    dev["ip_address"],
-                    dev["location"],
-                    dev["score"],
-                    c["title"],
-                    c["category"],
-                    c["severity"],
-                    "UYUMLU" if c["passed"] else "EKSİK",
-                    c["detail"],
-                ])
+                writer.writerow(
+                    base
+                    + [
+                        csv_safe(c["title"]),
+                        csv_safe(c["category"]),
+                        csv_safe(c["severity"]),
+                        "UYUMLU" if c["passed"] else "EKSİK",
+                        csv_safe(c["detail"]),
+                    ]
+                )
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),

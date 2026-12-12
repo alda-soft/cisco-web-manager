@@ -10,13 +10,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_permission
+from app.core.csv_safe import csv_safe
 from app.core.rbac import Permission
 from app.core.store import get_state_store
 from app.database import SessionLocal, get_db
 from app.drivers.factory import get_driver_for_device
 from app.models.device import Device
 from app.models.user import User
-from app.services.scope_service import filter_visible_devices, is_core_or_backbone_device
+from app.services.scope_service import (
+    filter_visible_devices,
+    get_allowed_device_ids,
+    is_core_or_backbone_device,
+    scan_guard,
+)
 
 router = APIRouter(prefix="/api/topology", tags=["Topology & Hardware Inventory"])
 
@@ -192,6 +198,14 @@ def get_topology_map(
     current_user: User = Depends(require_permission(Permission.VIEW_DEVICES)),
     db: Session = Depends(get_db),
 ):
+    with scan_guard(current_user, "topology", refresh) as (effective_refresh, notice):
+        result = _build_topology_map(location, effective_refresh, current_user, db)
+    if notice:
+        result["notice"] = notice
+    return result
+
+
+def _build_topology_map(location: str, refresh: bool, current_user: User, db: Session):
     all_devices = list(db.scalars(select(Device).order_by(Device.hostname)).all())
     visible_devices = filter_visible_devices(db, current_user, all_devices)
     locations = sorted({(d.location or "Genel").strip() for d in visible_devices if (d.location or "").strip()})
@@ -201,6 +215,17 @@ def get_topology_map(
 
     by_hostname: dict[str, Device] = {d.hostname.lower(): d for d in visible_devices}
     by_ip: dict[str, Device] = {d.ip_address: d for d in visible_devices}
+
+    # Managed devices the caller may not see (e.g. core switches for Helpdesk): never expose their details.
+    allowed_ids = get_allowed_device_ids(db, current_user)
+    hidden_by_hostname: dict[str, Device] = {}
+    hidden_by_ip: dict[str, Device] = {}
+    if allowed_ids is not None:
+        for d in all_devices:
+            if d.id not in allowed_ids:
+                hidden_by_hostname[d.hostname.lower()] = d
+                hidden_by_ip[d.ip_address] = d
+    hidden_slots: dict[int, str] = {}
 
     nodes: dict[str, dict[str, Any]] = {}
     for d in visible_devices:
@@ -239,8 +264,29 @@ def get_topology_map(
             rem_name = n["remote_device"]
             rem_ip = n["remote_ip"]
             matched = by_hostname.get(rem_name.lower()) or (by_ip.get(rem_ip) if rem_ip else None)
+            hidden = None
+            if not matched:
+                hidden = hidden_by_hostname.get(rem_name.lower()) or (hidden_by_ip.get(rem_ip) if rem_ip else None)
 
-            if matched:
+            if hidden:
+                slot = hidden_slots.setdefault(hidden.id, f"ext:uplink_{len(hidden_slots) + 1}")
+                dst_id = slot
+                rem_name, rem_ip = "Uplink", ""
+                n = {**n, "remote_interface": "", "remote_short": "", "platform": "", "capabilities": ""}
+                if dst_id not in nodes:
+                    nodes[dst_id] = {
+                        "id": dst_id,
+                        "device_id": None,
+                        "label": "Uplink",
+                        "ip": "-",
+                        "model": "Harici Cihaz",
+                        "location": "Harici",
+                        "status": "external",
+                        "tier": "external",
+                        "managed": False,
+                        "neighbor_count": 0,
+                    }
+            elif matched:
                 dst_id = f"dev:{matched.id}"
             else:
                 # If Helpdesk user doesn't have visibility to a core switch, mask or still show external uplink label safely
@@ -294,7 +340,7 @@ def get_topology_map(
                     "target_port": n["remote_short"],
                     "protocol": n["protocol"],
                     "link_type": "uplink"
-                    if ("Te" in n["local_short"] or "Eth1/4" in n["local_short"] or "Eth1/5" in n["local_short"] or nodes[dst_id]["tier"] in ("core", "router", "firewall"))
+                    if (hidden or "Te" in n["local_short"] or "Eth1/4" in n["local_short"] or "Eth1/5" in n["local_short"] or nodes[dst_id]["tier"] in ("core", "router", "firewall"))
                     else "access",
                 }
             )
@@ -325,6 +371,14 @@ def get_hardware_inventory_all(
     current_user: User = Depends(require_permission(Permission.VIEW_DEVICES)),
     db: Session = Depends(get_db),
 ):
+    with scan_guard(current_user, "hardware", refresh) as (effective_refresh, notice):
+        result = _build_hardware_inventory(location, effective_refresh, current_user, db)
+    if notice:
+        result["notice"] = notice
+    return result
+
+
+def _build_hardware_inventory(location: str, refresh: bool, current_user: User, db: Session):
     all_devices = list(db.scalars(select(Device).order_by(Device.hostname)).all())
     visible_devices = filter_visible_devices(db, current_user, all_devices)
     locations = sorted({(d.location or "Genel").strip() for d in visible_devices if (d.location or "").strip()})
@@ -366,10 +420,10 @@ def export_hardware_csv(
     for dev in data["devices"]:
         comps = dev.get("components") or []
         if not comps:
-            writer.writerow([dev["hostname"], dev["ip_address"], dev["location"], dev["model"], dev["ios_version"], "chassis", dev["hostname"], dev["model"], "-", dev["chassis_serial"], dev.get("error") or "-"])
+            writer.writerow([csv_safe(v) for v in (dev["hostname"], dev["ip_address"], dev["location"], dev["model"], dev["ios_version"], "chassis", dev["hostname"], dev["model"], "-", dev["chassis_serial"])] + [csv_safe(dev.get("error")) or "-"])
         else:
             for c in comps:
-                writer.writerow([dev["hostname"], dev["ip_address"], dev["location"], dev["model"], dev["ios_version"], c["component_type"], c["name"], c["pid"], c["vid"], c["serial_number"], c["description"]])
+                writer.writerow([csv_safe(v) for v in (dev["hostname"], dev["ip_address"], dev["location"], dev["model"], dev["ios_version"], c["component_type"], c["name"], c["pid"], c["vid"], c["serial_number"], c["description"])])
 
     buf.seek(0)
     return StreamingResponse(

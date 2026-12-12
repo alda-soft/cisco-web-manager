@@ -1,3 +1,5 @@
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import desc, select
@@ -20,9 +22,10 @@ from app.services.backup_service import (
     backup_all_online_devices,
     compute_backup_diff,
     create_device_backup,
+    read_config_text,
 )
 from app.services.logging_service import log_audit
-from app.services.scope_service import assert_device_access
+from app.services.scope_service import assert_device_access, get_allowed_device_ids
 
 router = APIRouter(prefix="/api", tags=["Config Backups & Diff"])
 
@@ -108,7 +111,8 @@ def get_backup_detail(
         raise HTTPException(status_code=404, detail="Yedek bulunamadı.")
     assert_device_access(db, current_user, bk.device_id)
     can_unmask = has_permission(current_user.role, Permission.VIEW_UNMASKED_CONFIG)
-    cfg = bk.config_text if can_unmask else mask_cisco_config(bk.config_text)
+    raw_cfg = read_config_text(bk)
+    cfg = raw_cfg if can_unmask else mask_cisco_config(raw_cfg)
     base = ConfigBackupOut.model_validate(bk).model_dump()
     return ConfigBackupDetailOut(**base, masked=not can_unmask, config_text=cfg)
 
@@ -124,12 +128,14 @@ def download_backup_file(
         raise HTTPException(status_code=404, detail="Yedek bulunamadı.")
     assert_device_access(db, current_user, bk.device_id)
     can_unmask = has_permission(current_user.role, Permission.VIEW_UNMASKED_CONFIG)
-    cfg = bk.config_text if can_unmask else mask_cisco_config(bk.config_text)
+    raw_cfg = read_config_text(bk)
+    cfg = raw_cfg if can_unmask else mask_cisco_config(raw_cfg)
     ts = bk.created_at.strftime("%Y%m%d_%H%M%S")
-    filename = f"{bk.device_hostname}_{ts}.cfg"
+    safe_host = re.sub(r"[^A-Za-z0-9._-]", "_", bk.device_hostname or "device")[:80]
+    filename = f"{safe_host}_{ts}.cfg"
     return PlainTextResponse(
         content=cfg,
-        headers={"Content-Disposition": f"attachment; filename={filename}"},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -174,6 +180,7 @@ def run_all_backups(
         user_id=current_user.id,
         role=current_user.role,
         ip_address=get_client_ip(request),
+        allowed_ids=get_allowed_device_ids(db, current_user),
     )
     return {
         **stats,

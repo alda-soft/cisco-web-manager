@@ -6,16 +6,18 @@ import time
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from pydantic import ValidationError
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.deps import get_client_ip, require_permission
-from app.core.rbac import Permission, has_permission
+from app.core.csv_safe import csv_safe
+from app.core.rbac import Permission, Role, has_permission
 from app.core.security import encrypt_secret, mask_cisco_config
 from app.database import get_db
 from app.drivers.factory import get_driver_for_device, get_driver_for_test, resolve_device_credentials
 from app.models.device import CredentialProfile, Device, DeviceLocation
-from app.models.user import User
+from app.models.user import User, UserDeviceAccess
 from app.schemas.device import (
     CredentialProfileCreate,
     CredentialProfileOut,
@@ -29,8 +31,9 @@ from app.schemas.device import (
     DeviceUpdate,
     RunningConfigOut,
 )
+from app.services.host_key_service import forget_host_key
 from app.services.logging_service import log_audit, log_command
-from app.services.scope_service import assert_device_access, get_allowed_device_ids
+from app.services.scope_service import assert_device_access, get_allowed_device_ids, get_user_device_scope
 
 router = APIRouter(prefix="/api", tags=["Devices & Vault"])
 
@@ -59,6 +62,30 @@ def _serialize_device(d: Device) -> DeviceOut:
     )
 
 
+def _can_manage_credentials(user: User) -> bool:
+    return has_permission(user.role, Permission.MANAGE_CREDENTIALS)
+
+
+def _require_credential_rights(user: User) -> None:
+    if not _can_manage_credentials(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Kimlik kasası profilini bir cihaza bağlamak için kimlik yönetimi yetkisi gerekir.",
+        )
+
+
+def _forbid_scoped_inventory_change(db: Session, user: User) -> None:
+    """Device-scoped (restricted) users may not add devices: new devices would fall outside their own scope."""
+    if user.role == Role.SUPER_ADMIN.value:
+        return
+    restricted, _ids = get_user_device_scope(db, user)
+    if restricted:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cihaz erişim kapsamı kısıtlı kullanıcılar envantere cihaz ekleyemez.",
+        )
+
+
 # ---------------- Managed Locations / Groups ---------------- #
 
 
@@ -74,7 +101,7 @@ def _ensure_location_exists(db: Session, location_name: str) -> None:
 
 @router.get("/locations", response_model=list[DeviceLocationOut])
 def list_device_locations(
-    _: User = Depends(require_permission(Permission.VIEW_DEVICES)),
+    current_user: User = Depends(require_permission(Permission.VIEW_DEVICES)),
     db: Session = Depends(get_db),
 ):
     # Sync any existing device.location values from live DB into managed catalog automatically
@@ -92,7 +119,11 @@ def list_device_locations(
         db.commit()
 
     all_locs = db.scalars(select(DeviceLocation).order_by(DeviceLocation.name)).all()
-    all_devs = db.scalars(select(Device.location)).all()
+    visible_ids = get_allowed_device_ids(db, current_user)
+    loc_stmt = select(Device.location)
+    if visible_ids is not None:
+        loc_stmt = loc_stmt.where(Device.id.in_(visible_ids)) if visible_ids else loc_stmt.where(Device.id == -1)
+    all_devs = db.scalars(loc_stmt).all()
     counts: dict[str, int] = {}
     for dloc in all_devs:
         key = (dloc or "").strip().lower()
@@ -190,7 +221,7 @@ def delete_device_location(
 
 @router.get("/credentials", response_model=list[CredentialProfileOut])
 def list_credential_profiles(
-    _: User = Depends(require_permission(Permission.VIEW_DEVICES)),
+    _: User = Depends(require_permission(Permission.MANAGE_DEVICES)),
     db: Session = Depends(get_db),
 ):
     profiles = db.scalars(
@@ -365,9 +396,25 @@ def list_devices(
 @router.post("/devices/test-connection", response_model=DeviceConnectionTestResponse)
 def test_connection_before_save(
     payload: DeviceConnectionTestRequest,
-    _: User = Depends(require_permission(Permission.MANAGE_DEVICES)),
+    current_user: User = Depends(require_permission(Permission.MANAGE_DEVICES)),
     db: Session = Depends(get_db),
 ):
+    if payload.credential_profile_id and not _can_manage_credentials(current_user):
+        # Vault credentials may only be tried against a host/port already bound to that profile
+        # on a device the caller can access (otherwise the vault password could be sent to any host).
+        allowed_ids = get_allowed_device_ids(db, current_user)
+        bound = db.scalars(
+            select(Device).where(
+                Device.ip_address == payload.ip_address,
+                Device.ssh_port == payload.ssh_port,
+                Device.credential_profile_id == payload.credential_profile_id,
+            )
+        ).all()
+        if not any(allowed_ids is None or d.id in allowed_ids for d in bound):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Kimlik kasası profili yalnızca profile bağlı ve erişiminiz olan bir cihazın adres/portunda denenebilir.",
+            )
     profile = db.get(CredentialProfile, payload.credential_profile_id) if payload.credential_profile_id else None
     creds = resolve_device_credentials(
         profile=profile,
@@ -487,13 +534,16 @@ def export_devices_csv(
     )
     for d in devices:
         writer.writerow(
-            [d.hostname, d.ip_address, d.ssh_port, d.device_type, d.driver_mode, d.model, d.ios_version, d.location, d.tags, d.status]
+            [
+                csv_safe(v)
+                for v in (d.hostname, d.ip_address, d.ssh_port, d.device_type, d.driver_mode, d.model, d.ios_version, d.location, d.tags, d.status)
+            ]
         )
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=cisco_devices_inventory.csv"},
+        headers={"Content-Disposition": "attachment; filename=\"cisco_devices_inventory.csv\""},
     )
 
 
@@ -504,9 +554,13 @@ async def import_devices_csv(
     current_user: User = Depends(require_permission(Permission.MANAGE_DEVICES)),
     db: Session = Depends(get_db),
 ):
-    raw = (await file.read()).decode("utf-8-sig", errors="ignore")
+    _forbid_scoped_inventory_change(db, current_user)
+    raw = (await file.read(2_000_001)).decode("utf-8-sig", errors="ignore")
+    if len(raw) > 2_000_000:
+        raise HTTPException(status_code=413, detail="CSV dosyası çok büyük (en fazla 2 MB).")
     reader = csv.DictReader(io.StringIO(raw))
-    default_profile = db.scalar(select(CredentialProfile).limit(1))
+    # Only callers who may manage vault credentials get the default profile attached.
+    default_profile = db.scalar(select(CredentialProfile).limit(1)) if _can_manage_credentials(current_user) else None
 
     created = 0
     skipped = 0
@@ -520,17 +574,34 @@ async def import_devices_csv(
             skipped += 1
             continue
 
+        try:
+            data = DeviceCreate(
+                hostname=hostname,
+                ip_address=ip_address,
+                ssh_port=int((row.get("ssh_port") or "22").strip()),
+                device_type=(row.get("device_type") or "cisco_ios").strip(),
+                driver_mode=(row.get("driver_mode") or "mock").strip(),
+                model=(row.get("model") or "Catalyst 9200L-24P-4G").strip(),
+                ios_version=(row.get("ios_version") or "17.9.4a").strip(),
+                location=(row.get("location") or "Merkez").strip(),
+                tags=(row.get("tags") or "").strip(),
+                credential_profile_id=default_profile.id if default_profile else None,
+            )
+        except (ValidationError, ValueError):
+            skipped += 1
+            continue
+
         device = Device(
-            hostname=hostname,
-            ip_address=ip_address,
-            ssh_port=int(row.get("ssh_port") or 22),
-            device_type=(row.get("device_type") or "cisco_ios").strip(),
-            driver_mode=(row.get("driver_mode") or "mock").strip(),
-            model=(row.get("model") or "Catalyst 9200L-24P-4G").strip(),
-            ios_version=(row.get("ios_version") or "17.9.4a").strip(),
-            location=(row.get("location") or "Merkez").strip(),
-            tags=(row.get("tags") or "").strip(),
-            credential_profile_id=default_profile.id if default_profile else None,
+            hostname=data.hostname,
+            ip_address=data.ip_address,
+            ssh_port=data.ssh_port,
+            device_type=data.device_type,
+            driver_mode=data.driver_mode,
+            model=data.model,
+            ios_version=data.ios_version,
+            location=data.location,
+            tags=data.tags,
+            credential_profile_id=data.credential_profile_id,
             status="unknown",
         )
         db.add(device)
@@ -557,6 +628,9 @@ def create_device(
     current_user: User = Depends(require_permission(Permission.MANAGE_DEVICES)),
     db: Session = Depends(get_db),
 ):
+    _forbid_scoped_inventory_change(db, current_user)
+    if payload.credential_profile_id:
+        _require_credential_rights(current_user)
     if db.scalar(select(Device).where(Device.hostname == payload.hostname)):
         raise HTTPException(status_code=400, detail="Bu hostname ile kayıtlı bir cihaz zaten var.")
 
@@ -636,6 +710,16 @@ def update_device(
     if not device:
         raise HTTPException(status_code=404, detail="Cihaz bulunamadı.")
 
+    if not _can_manage_credentials(current_user):
+        # Changing where/how a vault-credentialed device is reached would replay the vault secret elsewhere.
+        if payload.credential_profile_id is not None and payload.credential_profile_id != device.credential_profile_id:
+            _require_credential_rights(current_user)
+        if device.credential_profile_id is not None:
+            for field in ("ip_address", "ssh_port", "driver_mode", "device_type"):
+                new_val = getattr(payload, field)
+                if new_val is not None and new_val != getattr(device, field):
+                    _require_credential_rights(current_user)
+
     for field in [
         "hostname",
         "ip_address",
@@ -683,6 +767,32 @@ def update_device(
     return _serialize_device(loaded)
 
 
+@router.delete("/devices/{device_id}/host-key")
+def reset_device_host_key(
+    device_id: int,
+    request: Request,
+    current_user: User = Depends(require_permission(Permission.MANAGE_CREDENTIALS)),
+    db: Session = Depends(get_db),
+):
+    """Forget the pinned SSH host key after a legitimate device replacement (next connect re-learns it)."""
+    assert_device_access(db, current_user, device_id)
+    device = db.get(Device, device_id)
+    if not device:
+        raise HTTPException(status_code=404, detail="Cihaz bulunamadı.")
+    removed = forget_host_key(device.ip_address, device.ssh_port)
+    log_audit(
+        db,
+        user_id=current_user.id,
+        username=current_user.username,
+        role=current_user.role,
+        ip_address=get_client_ip(request),
+        action="device_host_key_reset",
+        target=device.hostname,
+        summary=f"{device.hostname} ({device.ip_address}:{device.ssh_port}) için kayıtlı SSH host key sıfırlandı.",
+    )
+    return {"removed": removed}
+
+
 @router.delete("/devices/{device_id}")
 def delete_device(
     device_id: int,
@@ -695,8 +805,11 @@ def delete_device(
     if not device:
         raise HTTPException(status_code=404, detail="Cihaz bulunamadı.")
     hostname = device.hostname
+    host, port = device.ip_address, device.ssh_port
+    db.execute(delete(UserDeviceAccess).where(UserDeviceAccess.device_id == device.id))
     db.delete(device)
     db.commit()
+    forget_host_key(host, port)
     log_audit(
         db,
         user_id=current_user.id,
