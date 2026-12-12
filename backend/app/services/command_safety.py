@@ -9,6 +9,8 @@ from typing import Iterable
 
 MAX_COMMAND_LINE_LENGTH = 512
 
+TURKISH_CHAR_ERROR = "Lütfen Türkçe Karakter Kullanmayınız !"
+
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
 
 
@@ -26,7 +28,9 @@ def assert_safe_line(line: str) -> str:
         )
     for ch in line:
         code = ord(ch)
-        if code < 0x20 or code > 0x7E:
+        if code > 0x7E:
+            raise UnsafeCommandError(TURKISH_CHAR_ERROR)
+        if code < 0x20 or code == 0x7F:
             raise UnsafeCommandError(
                 "Komut satırı yalnızca yazdırılabilir ASCII karakterler içerebilir "
                 "(satır sonu, kontrol veya ASCII dışı karakter yasak)"
@@ -48,6 +52,8 @@ def assert_safe_token(value: str, *, max_length: int = 64) -> str:
         raise UnsafeCommandError("Değer boş olamaz")
     if len(value) > max_length:
         raise UnsafeCommandError(f"Değer çok uzun (en fazla {max_length} karakter)")
+    if any(ord(ch) > 0x7E for ch in value):
+        raise UnsafeCommandError(TURKISH_CHAR_ERROR)
     if not _TOKEN_RE.match(value):
         raise UnsafeCommandError(
             "Değer yalnızca harf, rakam ve _ . : / - karakterlerini içerebilir"

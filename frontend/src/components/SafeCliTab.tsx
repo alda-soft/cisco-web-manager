@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiRequest, ApiError } from '../lib/api';
+import { hasNonAsciiChars, TURKISH_CHAR_WARNING } from '../lib/asciiCheck';
 import { useAuth } from '../context/AuthContext';
 
 interface CliPreset {
@@ -45,6 +46,7 @@ export const SafeCliTab: React.FC<SafeCliTabProps> = ({ deviceId, hostname }) =>
   const [history, setHistory] = useState<string[]>([]);
   const [histIdx, setHistIdx] = useState<number>(-1);
   const [running, setRunning] = useState(false);
+  const hasNonAsciiCmd = hasNonAsciiChars(command);
 
   const outputEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -61,6 +63,22 @@ export const SafeCliTab: React.FC<SafeCliTabProps> = ({ deviceId, hostname }) =>
   const executeCommand = async (cmdText: string, execMode: 'read' | 'config' = mode) => {
     const trimmed = cmdText.trim();
     if (!trimmed || running) return;
+    if (hasNonAsciiChars(trimmed)) {
+      setEntries((prev) => [
+        ...prev,
+        {
+          id: Date.now() + Math.random(),
+          mode: execMode,
+          command: trimmed,
+          allowed: false,
+          blocked_reason: TURKISH_CHAR_WARNING,
+          output: '',
+          duration_ms: 0,
+          timestamp: new Date().toLocaleTimeString('tr-TR'),
+        },
+      ]);
+      return;
+    }
     setRunning(true);
     setHistory((prev) => [trimmed, ...prev.filter((c) => c !== trimmed)].slice(0, 40));
     setHistIdx(-1);
@@ -316,12 +334,18 @@ export const SafeCliTab: React.FC<SafeCliTabProps> = ({ deviceId, hostname }) =>
           />
           <button
             type="submit"
-            disabled={running || !command.trim()}
+            disabled={running || !command.trim() || hasNonAsciiCmd}
             className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
           >
             <Send className="h-3.5 w-3.5" /> {running ? 'Çalışıyor...' : 'Çalıştır'}
           </button>
         </form>
+        {hasNonAsciiCmd && (
+          <div className="flex items-center gap-1.5 border-t border-rose-500/40 bg-rose-950/70 px-4 py-1.5 text-xs font-semibold text-rose-300">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            {TURKISH_CHAR_WARNING}
+          </div>
+        )}
         {mode !== 'config' && (
           <p className="border-t border-slate-800 bg-slate-900/90 px-4 pb-2 pt-1.5 text-[11px] text-slate-400">
             Tanılama modu kuralı: <span className="font-mono">show …</span> komutu, en fazla bir{' '}

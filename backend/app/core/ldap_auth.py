@@ -56,12 +56,14 @@ def authenticate_ad_user(
         server = Server(server_url, use_ssl=use_ssl, tls=tls, get_info=ALL, connect_timeout=5)
 
         bind_user = username if ("\\" in username or "@" in username) else (f"{username}@{domain}" if domain else username)
-        # Plain ldap:// is upgraded with StartTLS before the bind so the password never travels in cleartext
+        require_starttls = bool(ad_config.get("require_starttls", True))
+        auto_bind_mode = True if (use_ssl or not require_starttls) else AUTO_BIND_TLS_BEFORE_BIND
+        # Plain ldap:// upgrades with StartTLS before bind unless administrator explicitly allows non-TLS internal bind
         conn = Connection(
             server,
             user=bind_user,
             password=password,
-            auto_bind=True if use_ssl else AUTO_BIND_TLS_BEFORE_BIND,
+            auto_bind=auto_bind_mode,
             receive_timeout=5,
         )
 

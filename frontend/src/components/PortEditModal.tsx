@@ -12,6 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiRequest, ApiError } from '../lib/api';
+import { hasNonAsciiChars, TURKISH_CHAR_WARNING } from '../lib/asciiCheck';
 import type { DryRunResponse, PortActionResult, PortItem, VlanItem } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { StatusBadge } from './StatusBadge';
@@ -55,6 +56,7 @@ export const PortEditModal: React.FC<PortEditModalProps> = ({
   const [busy, setBusy] = useState(false);
 
   const [protectReason, setProtectReason] = useState(port.protected_reason || 'Kritik Sunucu / Uplink Portu');
+  const hasNonAsciiDesc = description !== port.description && hasNonAsciiChars(description);
 
   useEffect(() => {
     setDryRun(null);
@@ -245,12 +247,23 @@ export const PortEditModal: React.FC<PortEditModalProps> = ({
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="Örn: PC-AHMET-MUHASEBE"
                   maxLength={200}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-cyan-500 focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-white dark:placeholder-slate-500"
+                  className={`w-full rounded-lg border bg-white px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:outline-none disabled:opacity-50 dark:bg-slate-900 dark:text-white dark:placeholder-slate-500 ${
+                    hasNonAsciiDesc
+                      ? 'border-rose-400 focus:border-rose-500 dark:border-rose-500'
+                      : 'border-slate-300 focus:border-cyan-500 dark:border-slate-700'
+                  }`}
                 />
-                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  Yalnızca yazdırılabilir ASCII karakterler kabul edilir (en fazla 200); ş, ı, ğ gibi Türkçe karakterler ve
-                  “?” switch CLI yolunda desteklenmez.
-                </p>
+                {hasNonAsciiDesc ? (
+                  <p className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    {TURKISH_CHAR_WARNING}
+                  </p>
+                ) : (
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Yalnızca yazdırılabilir ASCII karakterler kabul edilir (en fazla 200); ş, ı, ğ gibi Türkçe karakterler ve
+                    “?” switch CLI yolunda desteklenmez.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -433,7 +446,7 @@ export const PortEditModal: React.FC<PortEditModalProps> = ({
             <>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || hasNonAsciiDesc}
                 onClick={handleDryRun}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-300 bg-cyan-50 px-4 py-2 text-xs font-semibold text-cyan-700 transition hover:bg-cyan-100 disabled:opacity-50 dark:border-cyan-500/40 dark:bg-cyan-500/10 dark:text-cyan-300 dark:hover:bg-cyan-500/20"
               >
@@ -441,7 +454,7 @@ export const PortEditModal: React.FC<PortEditModalProps> = ({
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || hasNonAsciiDesc}
                 onClick={handleApply}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-cyan-600/20 transition hover:bg-cyan-500 disabled:opacity-50"
               >

@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { hasNonAsciiChars, TURKISH_CHAR_WARNING } from '../lib/asciiCheck';
 import { useAuth } from '../context/AuthContext';
 
 interface TargetDev {
@@ -539,6 +540,12 @@ export const ApprovalsPage: React.FC = () => {
                   placeholder={'vlan 120\nname YENI_BOLUM\nexit'}
                   className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-950 p-3 font-mono text-xs text-cyan-300 dark:border-slate-700"
                 />
+                {hasNonAsciiChars(commandsText) && (
+                  <p className="mt-1.5 flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-300">
+                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                    {TURKISH_CHAR_WARNING}
+                  </p>
+                )}
               </div>
 
               <div>
@@ -569,7 +576,7 @@ export const ApprovalsPage: React.FC = () => {
               </button>
               <button
                 type="submit"
-                disabled={creating}
+                disabled={creating || hasNonAsciiChars(commandsText)}
                 className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-700 disabled:opacity-60"
               >
                 {creating ? 'Gönderiliyor...' : 'Onay Kuyruğuna Gönder'}

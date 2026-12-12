@@ -214,6 +214,7 @@ export interface AllSystemSettings {
     base_dn: string;
     use_ssl: boolean;
     verify_cert: boolean;
+    require_starttls?: boolean;
     group_role_mapping: Record<string, string>;
   };
   radius: {

@@ -1030,6 +1030,51 @@ def test_topology_compliance_and_4eyes_approval(client: TestClient):
     assert approved_body["execution_result"]["succeeded"] == 1
 
 
+def test_ad_optional_starttls_and_turkish_char_message(client: TestClient, monkeypatch):
+    import ldap3
+
+    from app.core.ldap_auth import authenticate_ad_user
+    from app.services.command_safety import TURKISH_CHAR_ERROR, UnsafeCommandError, assert_safe_line
+
+    seen_modes: list[object] = []
+
+    class FakeConn:
+        entries = []
+
+        def __init__(self, *a, **k):
+            seen_modes.append(k.get("auto_bind"))
+
+        def search(self, **kw):
+            pass
+
+        def unbind(self):
+            pass
+
+    monkeypatch.setattr(ldap3, "Connection", FakeConn)
+    base_cfg = {"enabled": True, "server_url": "ldap://10.10.1.10:389", "base_dn": "DC=corp,DC=local", "domain": "corp.local"}
+    authenticate_ad_user("testuser", "pw", {**base_cfg, "require_starttls": True})
+    authenticate_ad_user("testuser", "pw", {**base_cfg, "require_starttls": False})
+    assert seen_modes[0] == ldap3.AUTO_BIND_TLS_BEFORE_BIND
+    assert seen_modes[1] is True
+
+    with pytest.raises(UnsafeCommandError) as exc_info:
+        assert_safe_line("description PC-MÜDÜR")
+    assert str(exc_info.value) == TURKISH_CHAR_ERROR
+
+    admin_token = _login(client, "admin", "Admin123!")
+    a_headers = {"Authorization": f"Bearer {admin_token}"}
+    devs = client.get("/api/devices", headers=a_headers).json()
+    sw_id = next(d["id"] for d in devs if d["status"] == "online")
+    bad_port = client.post(
+        f"/api/devices/{sw_id}/ports/GigabitEthernet1/0/12/dry-run",
+        headers=a_headers,
+        json={"description": "PC-MÜDÜR"},
+    )
+    assert bad_port.status_code == 422
+    assert TURKISH_CHAR_ERROR in bad_port.text
+
+
+
 
 
 

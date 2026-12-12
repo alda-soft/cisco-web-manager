@@ -389,6 +389,48 @@ export const SettingsPage: React.FC = () => {
                 className={inputCls}
               />
             </div>
+
+            <div className="sm:col-span-2 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={cfg.ad.require_starttls ?? true}
+                  onChange={(e) => setCfg({ ...cfg, ad: { ...cfg.ad, require_starttls: e.target.checked } })}
+                  className="mt-0.5 accent-cyan-600 dark:accent-cyan-500"
+                />
+                <span>
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    ldap:// (Port 389) bağlantılarında StartTLS zorunlu
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-slate-500 dark:text-slate-400">
+                    Sertifikası olmayan dahili Windows DC&apos;lerde ldap://...:389 bağlantı hatası alıyorsanız bu işareti kaldırın.
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={cfg.ad.verify_cert}
+                  onChange={(e) => setCfg({ ...cfg, ad: { ...cfg.ad, verify_cert: e.target.checked } })}
+                  className="mt-0.5 accent-cyan-600 dark:accent-cyan-500"
+                />
+                <span>
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    SSL / TLS sunucu sertifikasını doğrula
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-slate-500 dark:text-slate-400">
+                    Kurum içi self-signed DC sertifikası kullanıyorsanız kapatabilirsiniz.
+                  </span>
+                </span>
+              </label>
+
+              {cfg.ad.server_url.trim().toLowerCase().startsWith('ldap://') && cfg.ad.require_starttls === false && (
+                <div className="sm:col-span-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200">
+                  <strong>Uyarı:</strong> StartTLS kapalıyken <code>ldap://</code> (389) oturum bilgileri şifresiz iletilir. Yalnızca izole yönetim ağındaki dahili DC&apos;ler için kullanın; kalıcı çözüm için DC&apos;ye LDAPS/StartTLS sertifikası kurun.
+                </div>
+              )}
+            </div>
           </div>
 
           <div>

@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field, field_validator
 
-from app.services.command_safety import UnsafeCommandError, assert_safe_line
+from app.services.command_safety import TURKISH_CHAR_ERROR, UnsafeCommandError, assert_safe_line
 
 
 class PortOut(BaseModel):
@@ -53,6 +53,8 @@ class PortChangeRequest(BaseModel):
         try:
             assert_safe_line(v.strip())
         except UnsafeCommandError as exc:
+            if str(exc) == TURKISH_CHAR_ERROR:
+                raise ValueError(TURKISH_CHAR_ERROR)
             raise ValueError(f"Geçersiz açıklama: {exc}")
         return v
 

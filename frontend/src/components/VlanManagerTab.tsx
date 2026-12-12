@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Eye, Layers, Play, Plus, Terminal, Trash2 } from 'lucide-react';
+import { AlertTriangle, Eye, Layers, Play, Plus, Terminal, Trash2 } from 'lucide-react';
 import { apiRequest, ApiError } from '../lib/api';
+import { hasNonAsciiChars, TURKISH_CHAR_WARNING } from '../lib/asciiCheck';
 import { useAuth } from '../context/AuthContext';
 import type { VlanItem } from '../types';
 import { StatusBadge } from './StatusBadge';
@@ -24,6 +25,7 @@ export const VlanManagerTab: React.FC<VlanManagerTabProps> = ({ deviceId, vlans,
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const hasNonAsciiName = hasNonAsciiChars(name);
 
   const handleDryRun = async () => {
     if (!vlanId || !name.trim()) return;
@@ -135,7 +137,7 @@ export const VlanManagerTab: React.FC<VlanManagerTabProps> = ({ deviceId, vlans,
             />
             <button
               type="button"
-              disabled={busy || !vlanId || !name.trim()}
+              disabled={busy || !vlanId || !name.trim() || hasNonAsciiName}
               onClick={handleDryRun}
               className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-300 bg-cyan-50 px-3.5 py-2 text-xs font-semibold text-cyan-700 hover:bg-cyan-100 disabled:opacity-50 dark:border-cyan-500/40 dark:bg-cyan-500/10 dark:text-cyan-300 dark:hover:bg-cyan-500/20"
             >
@@ -143,12 +145,19 @@ export const VlanManagerTab: React.FC<VlanManagerTabProps> = ({ deviceId, vlans,
             </button>
             <button
               type="submit"
-              disabled={busy || !vlanId || !name.trim()}
+              disabled={busy || !vlanId || !name.trim() || hasNonAsciiName}
               className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-600 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-cyan-600/20 hover:bg-cyan-500 disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" /> {busy ? 'Uygulanıyor...' : 'VLAN Uygula'}
             </button>
           </div>
+
+          {hasNonAsciiName && (
+            <p className="flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-300">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              {TURKISH_CHAR_WARNING}
+            </p>
+          )}
 
           {dryRunCmds && (
             <div className="rounded-xl border border-cyan-300 bg-cyan-50/50 p-3 dark:border-cyan-500/30 dark:bg-slate-950">
