@@ -27,10 +27,17 @@ _FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 def normalize_username(value: str) -> str:
     """Canonical form for case-insensitive username comparison (NFKC + casefold; identical on every DB dialect)."""
-    folded = unicodedata.normalize("NFKC", value.strip()).casefold()
-    # Turkish: "İ".casefold() is "i" + U+0307 and "I" folds to "i", never to "ı"; fold both onto "i"
-    # so GÖKHAN.YILMAZ / gökhan.yılmaz and İsmail / ismail are one identity. Stored names are unchanged.
-    return folded.replace("\u0307", "").replace("ı", "i")
+    return unicodedata.normalize("NFKC", value.strip()).casefold()
+
+
+def fold_username_tr(value: str) -> str:
+    """Looser key on top of normalize_username: Turkish İ/I/ı/i collapse onto "i".
+
+    "İ".casefold() is "i" + U+0307 and "I" folds to "i", never to "ı". Used ONLY to refuse look-alike
+    names at creation and as a local-login fallback; never to resolve AD/RADIUS identities, where
+    "aydın" and "aydin" can be two different people.
+    """
+    return normalize_username(value).replace("\u0307", "").replace("ı", "i")
 
 
 def validate_username(value: str) -> str:

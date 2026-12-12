@@ -111,21 +111,41 @@ _DANGEROUS_SEQUENCES: list[tuple[int, tuple[str, ...], str]] = [
     (2, ("clear",), "Exec komutu (clear) konfigürasyon modunda çalıştırılamaz."),
     (3, ("cli", "alias"), "Alias tanımı (cli alias) engellendi."),
     (4, ("bash",), "Sistem kabuğu (bash) engellendi."),
+    (3, ("tclsh",), "Sistem kabuğu (tclsh) engellendi."),
+    (3, ("app-hosting",), "Uygulama barındırma (app-hosting) komutu engellendi."),
+    (4, ("software",), "Yazılım yönetimi (software) komutu engellendi."),
+    (3, ("squeeze",), "Dosya sistemi komutu (squeeze) engellendi."),
+    (3, ("fsck",), "Dosya sistemi komutu (fsck) engellendi."),
+    (3, ("upgrade",), "Yazılım yükseltme (upgrade) komutu engellendi."),
+    (4, ("issu",), "Yazılım yükseltme (issu) komutu engellendi."),
+    (3, ("system", "switchover"), "Supervisor switchover komutu engellendi."),
     (3, ("vsh",), "Sistem kabuğu (vsh) engellendi."),
     (4, ("feature", "bash-shell"), "Sistem kabuğu (feature bash-shell) engellendi."),
 ]
 _NESTED_OPENERS = ("class", "key", "address-family")  # open a level below an already open sub-mode
 
 
+_SOURCE_IFACE = re.compile(
+    r"^(?:eth|ethernet|po|port-channel|lo|loopback|vlan|mgmt|fa|fastethernet|gi|gigabitethernet|te|tengigabitethernet"
+    r"|twe|fo|fortygigabitethernet|hu|hundredgige)\d[\d/.,-]*$"
+)
+_SOURCE_ARG = re.compile(r"^[\d./:,a-f-]+$")  # vlan ids / lists, IPv4, IPv6
+
+
 def _is_script_source(toks: list[str]) -> bool:
-    """NX-OS `source <file>` runs a script; `source Vlan10` / `source interface ...` are sub-mode config."""
-    if not toks or toks[0] != "source":
+    """NX-OS `source <script>` runs a file. Allowlist: only sub-mode config forms pass
+    (`source Vlan10`, `source interface Gi1/0/1 [both]`, `source vlan 10`, `source ip 10.0.0.1`)."""
+    if not toks or not (len(toks[0]) >= 3 and "source".startswith(toks[0])):
         return False
-    if len(toks) == 1:
-        return True
-    if toks[1] in ("interface", "vlan", "ip", "ipv6"):
+    if len(toks) >= 2 and _SOURCE_IFACE.match(toks[1]):
         return False
-    return ":" in toks[1] or "." in toks[1] or "/" in toks[1] and not toks[1][:1].isalpha()
+    if len(toks) >= 3 and toks[1] == "interface" and _SOURCE_IFACE.match(toks[2]):
+        return False
+    if len(toks) >= 3 and toks[1] in ("vlan", "ip", "ipv6") and _SOURCE_ARG.match(toks[2]):
+        return False
+    return True
+
+
 _END_WORDS = ("end", "abort", "quit")  # leave config mode: the rest of a body would run in privileged exec
 
 # Sub-mode tracking for multi-line bodies. `exit` at global level leaves config mode and would run the
@@ -229,7 +249,7 @@ def _check_dangerous_tokens(toks: list[str]) -> str | None:
 
 
 def _v4_int(tok: str) -> int | None:
-    if tok.isdigit() and len(tok) <= 10:
+    if tok.isascii() and tok.isdigit() and len(tok) <= 10:
         return int(tok) if int(tok) <= 0xFFFFFFFF else None  # `ip route 0 0 x` short form: fail closed
     parts = tok.split(".")
     if len(parts) != 4 or not all(p.isdigit() and len(p) <= 3 for p in parts):
@@ -299,7 +319,9 @@ def _filter_error(kw: str, arg: str) -> str | None:
     # NX-OS chains pipes (`| cut`, `| sscp`, `| vsh`, `| tee` ...), so any spaced pipe is refused.
     if re.search(r"\s\||\|\s|\|$|^\|", arg):
         return "Pipe filtresinde ikinci bir '|' (zincirleme pipe) kullanılamaz; regex alternatifi için boşluksuz 'a|b' yazın."
-    if re.search(r"\|(red|tee|app)[a-z]*\s", arg, re.IGNORECASE):
+    # Unspaced sinks: abbreviations of redirect/tee/append and the NX-OS sinks. IOS reads the whole
+    # argument as one regex; NX-OS may split unspaced pipes, so refuse them everywhere.
+    if re.search(r"\|(?:re|red[a-z]*|t|te|tee|a|ap|app[a-z]*)(?:\s|:|$)|\|(?:sscp|vsh|email|sed)\b", arg, re.IGNORECASE):
         return "Pipe filtresinde redirect/tee/append kullanılamaz."
     return None
 
@@ -407,19 +429,22 @@ def check_config_line(line: str, can_unmask: bool = False) -> str | None:
     return None
 
 
-_BANNER_TYPES = ("motd", "login", "exec", "incoming", "prompt-timeout", "slip-ppp", "config-save")
+# Text mode is entered only for forms every supported platform parses the same way: the exact
+# keywords motd/login/exec and a single punctuation delimiter. Anything else (typeless banners,
+# abbreviations, image-specific types such as config-save) leaves the following lines policy-checked.
+_BANNER_TYPES = ("motd", "login", "exec")
+_BANNER_MAX_LINES = 40
+_BANNER_MAX_LINE_LEN = 200
 
 
 def _banner_delimiter(line: str) -> str | None:
-    """`banner <type> <delim>...` opening a multi-line body: returns the delimiter, else None."""
+    """`banner motd|login|exec <delim>...` opening a multi-line body: returns the delimiter, else None."""
     parts = line.strip().split(None, 2)
-    if len(parts) < 3 or not _is_prefix_of(parts[0].lower(), "banner", 3):
-        return None
-    # Only `banner <known type> <delim>`: with a typeless `banner # text #` the device takes the
-    # 2nd token as delimiter and closes on the same line, so later lines are commands.
-    if not any(_is_prefix_of(parts[1].lower(), t, 1) for t in _BANNER_TYPES):
+    if len(parts) < 3 or parts[0].lower() != "banner" or parts[1].lower() not in _BANNER_TYPES:
         return None
     delim, rest = parts[2][0], parts[2][1:]
+    if delim.isalnum() or delim in "\"%":
+        return None
     return None if delim in rest else delim
 
 
@@ -427,6 +452,7 @@ def evaluate_config_commands(commands: list[str], can_unmask: bool = False) -> s
     """Evaluate an explicit list of config lines (one line each); returns block reason or None."""
     depth = 0  # sub-modes opened and not yet exited within this body
     banner_delim: str | None = None
+    banner_lines = 0
     for ln in commands:
         if banner_delim is not None:
             # Banner body is text on the device, not commands: only the character-level check applies.
@@ -434,7 +460,16 @@ def evaluate_config_commands(commands: list[str], can_unmask: bool = False) -> s
                 assert_safe_line(ln)
             except UnsafeCommandError as exc:
                 return f"Güvenlik Politikası Engeli: {exc}"
+            banner_lines += 1
+            if banner_lines > _BANNER_MAX_LINES or len(ln) > _BANNER_MAX_LINE_LEN:
+                return (
+                    f"Güvenlik Politikası Engeli: Banner metni en fazla {_BANNER_MAX_LINES} satır ve satır başına "
+                    f"{_BANNER_MAX_LINE_LEN} karakter olabilir."
+                )
             if banner_delim in ln:
+                # The device closes at the first delimiter; nothing but the literal `^C` idiom may follow it.
+                if ln.partition(banner_delim)[2].strip() not in ("", "C"):
+                    return "Güvenlik Politikası Engeli: Banner kapatma karakterinden sonra metin olamaz."
                 banner_delim = None
             continue
         reason = check_config_line(ln, can_unmask)
@@ -443,6 +478,7 @@ def evaluate_config_commands(commands: list[str], can_unmask: bool = False) -> s
         banner_delim = _banner_delimiter(ln)
         if banner_delim is not None:
             depth = 0
+            banner_lines = 0
             continue
         toks = ln.lower().split()
         if _is_exit(toks):

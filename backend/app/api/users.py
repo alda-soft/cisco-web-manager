@@ -139,7 +139,7 @@ def create_user(
 ):
     if payload.role not in [r.value for r in Role]:
         raise HTTPException(status_code=400, detail="Geçersiz rol.")
-    if find_users_ci(db, payload.username):
+    if find_users_ci(db, payload.username, turkish_fold=True):
         raise HTTPException(status_code=400, detail="Bu kullanıcı adı zaten kayıtlı.")
 
     user = User(

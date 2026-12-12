@@ -552,7 +552,10 @@ def test_turkish_case_matching_is_python_side_and_consistent(client):
     from app.schemas.user import normalize_username
 
     assert normalize_username("GÖKHAN") == normalize_username("gÖkhan") == normalize_username("GÖKHAN")
-    assert normalize_username("İ") == normalize_username("I") == normalize_username("ı")  # Turkish i forms: one identity
+    assert normalize_username("İ") != normalize_username("I")  # strict identity key keeps them apart
+    from app.schemas.user import fold_username_tr
+
+    assert fold_username_tr("İ") == fold_username_tr("I") == fold_username_tr("ı")
     assert normalize_username("e\u0301") == normalize_username("\u00e9")  # NFC: decomposed == composed
     admin_h = _admin_headers(client)
     base = f"çağrı{uuid.uuid4().hex[:6]}"
@@ -665,14 +668,18 @@ def test_username_compatibility_forms_fold_to_the_same_identity():
 
     assert normalize_username("ａdmin") == normalize_username("ADMIN") == "admin"
     assert validate_username("gökhan.yılmaz") == "gökhan.yılmaz"
-    assert normalize_username("admın") == normalize_username("admin")  # look-alike cannot be a second account
+    from app.schemas.user import fold_username_tr
+
+    assert normalize_username("admın") != normalize_username("admin")  # not the break-glass identity
+    assert fold_username_tr("admın") == fold_username_tr("admin")  # but refused as a look-alike at creation
 
 
 def test_username_turkish_case_variants_are_one_identity():
-    from app.schemas.user import normalize_username
+    from app.schemas.user import fold_username_tr, normalize_username
 
-    assert normalize_username("GÖKHAN.YILMAZ") == normalize_username("gökhan.yılmaz")
-    assert normalize_username("İsmail.Çelik") == normalize_username("ismail.çelik")
+    assert fold_username_tr("GÖKHAN.YILMAZ") == fold_username_tr("gökhan.yılmaz")
+    assert fold_username_tr("İsmail.Çelik") == fold_username_tr("ismail.çelik")
+    assert normalize_username("aydın") != normalize_username("aydin")  # external identities stay distinct
 
 
 def test_short_password_error_is_the_turkish_policy_message():
@@ -710,3 +717,18 @@ def test_redis_outage_maps_to_503(client, monkeypatch):
     monkeypatch.setattr(auth_mod, "throttle_check", boom)
     r = client.post("/api/auth/login", json={"username": "admin", "password": "x" * 12})
     assert r.status_code == 503 and "Redis" in r.json()["detail"]
+
+
+def test_external_lookup_does_not_fold_turkish_i(client):
+    from app.api.deps import find_users_ci
+    from app.database import SessionLocal
+    from app.models.user import User
+
+    with SessionLocal() as db:
+        name = f"aydin{uuid.uuid4().hex[:6]}"
+        db.add(User(username=name, email=f"{name}@corp.local", full_name="x", password_hash="!", role="super_admin",
+                    auth_source="radius", is_active=True))
+        db.commit()
+        variant = name.replace("i", "ı", 1)
+        assert find_users_ci(db, variant) == []  # strict key: a different RADIUS principal
+        assert len(find_users_ci(db, variant, turkish_fold=True)) == 1  # only the look-alike check sees it

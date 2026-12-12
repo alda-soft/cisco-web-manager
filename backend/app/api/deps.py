@@ -15,7 +15,7 @@ from app.core.security import decode_access_token
 from app.core.store import get_state_store
 from app.database import get_db
 from app.models.user import User
-from app.schemas.user import normalize_username
+from app.schemas.user import fold_username_tr, normalize_username
 from app.services.scope_service import assert_device_access
 from app.services.settings_service import get_security_settings
 
@@ -104,10 +104,14 @@ def revoke_user_sessions(user_id: int, keep_sid: str | None = None) -> None:
             store.delete(index_key)
 
 
-def find_users_ci(db: Session, username: str) -> list[User]:
-    """Case-insensitive username lookup done in Python (NFC + casefold), so SQLite and PostgreSQL agree on Turkish/Unicode names."""
-    target = normalize_username(username)
-    ids = [uid for uid, name in db.execute(select(User.id, User.username)).all() if normalize_username(name) == target]
+def find_users_ci(db: Session, username: str, *, turkish_fold: bool = False) -> list[User]:
+    """Case-insensitive username lookup done in Python (NFKC + casefold), so SQLite and PostgreSQL agree.
+
+    turkish_fold=True also treats İ/I/ı/i as one letter (creation look-alike check, local-login fallback).
+    """
+    key = fold_username_tr if turkish_fold else normalize_username
+    target = key(username)
+    ids = [uid for uid, name in db.execute(select(User.id, User.username)).all() if key(name) == target]
     if not ids:
         return []
     return list(db.scalars(select(User).where(User.id.in_(ids)).order_by(User.id)).all())

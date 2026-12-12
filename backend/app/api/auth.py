@@ -332,6 +332,12 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     user: User | None = None
     source = payload.auth_source
     lookup_name = normalize_username(payload.username) if source == "local" else _external_name(payload.username)
+    if source == "local" and not any(r.auth_source == "local" for r in _find_users_ci(db, lookup_name)):
+        # Turkish İ/I/ı/i typed in another case (GÖKHAN.YILMAZ for gökhan.yılmaz): accept only an unambiguous
+        # local match and continue under that account's own name, so throttle and lockout stay per account.
+        folded = [r for r in _find_users_ci(db, lookup_name, turkish_fold=True) if r.auth_source == "local"]
+        if len(folded) == 1:
+            lookup_name = normalize_username(folded[0].username)
     if not lookup_name:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=GENERIC_LOGIN_ERROR)
 
