@@ -1,18 +1,36 @@
 from datetime import datetime
-from pydantic import BaseModel, Field
+import re
+
+from pydantic import BaseModel, Field, field_validator
 
 EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+
+
+def validate_password_strength(value: str | None) -> str | None:
+    """New passwords: at least 10 characters with 3 of 4 classes (lower, upper, digit, symbol)."""
+    if value is None:
+        return value
+    if len(value) < 10:
+        raise ValueError("Şifre en az 10 karakter olmalıdır.")
+    classes = sum(
+        bool(re.search(pattern, value)) for pattern in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]")
+    )
+    if classes < 3:
+        raise ValueError("Şifre; küçük harf, büyük harf, rakam ve sembolden en az 3 türü içermelidir.")
+    return value
 
 
 class UserCreate(BaseModel):
     username: str = Field(..., min_length=2, max_length=100)
     email: str = Field(..., min_length=5, max_length=255, pattern=EMAIL_PATTERN)
     full_name: str = Field(default="", max_length=200)
-    password: str = Field(..., min_length=8, max_length=128)
+    password: str = Field(..., min_length=10, max_length=128)
     role: str = Field(default="read_only")
     two_factor_enabled: bool = False
     restrict_devices: bool = False
     allowed_device_ids: list[int] = Field(default_factory=list)
+
+    _check_password = field_validator("password")(validate_password_strength)
 
 
 class UserUpdate(BaseModel):
@@ -21,9 +39,11 @@ class UserUpdate(BaseModel):
     role: str | None = None
     is_active: bool | None = None
     two_factor_enabled: bool | None = None
-    password: str | None = Field(default=None, min_length=8, max_length=128)
+    password: str | None = Field(default=None, min_length=10, max_length=128)
     restrict_devices: bool | None = None
     allowed_device_ids: list[int] | None = None
+
+    _check_password = field_validator("password")(validate_password_strength)
 
 
 class UserDeviceScopeUpdate(BaseModel):

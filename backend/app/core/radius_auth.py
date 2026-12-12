@@ -3,11 +3,13 @@
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import re
 import secrets
 import socket
 import struct
 from typing import Any
 
+from app.config import get_settings
 from app.core.rbac import Role
 
 # RADIUS Packet Codes (RFC 2865)
@@ -146,6 +148,7 @@ def _parse_response(
     reply_messages: list[str] = []
     state_hex = ""
     role_attrs: list[str] = []
+    msg_auth_offset: int | None = None
 
     pos = 0
     while pos + 2 <= len(attrs_raw):
@@ -153,6 +156,8 @@ def _parse_response(
         if alen < 2 or pos + alen > len(attrs_raw):
             break
         aval = attrs_raw[pos + 2 : pos + alen]
+        if atype == ATTR_MESSAGE_AUTHENTICATOR and alen == 18:
+            msg_auth_offset = pos + 2
         pos += alen
 
         if atype == ATTR_REPLY_MESSAGE:
@@ -166,6 +171,19 @@ def _parse_response(
         elif atype == ATTR_VENDOR_SPECIFIC:
             role_attrs.extend(_extract_vsa_strings(aval))
 
+    if msg_auth_offset is not None:
+        # RFC 3579: HMAC-MD5 over the response with the Request Authenticator and a zeroed Message-Authenticator
+        zeroed = attrs_raw[:msg_auth_offset] + b"\x00" * 16 + attrs_raw[msg_auth_offset + 16 :]
+        expected_ma = hmac.new(
+            secret,
+            struct.pack("!BBH", resp_code, resp_id, resp_len) + req_auth + zeroed,
+            hashlib.md5,
+        ).digest()
+        if not hmac.compare_digest(attrs_raw[msg_auth_offset : msg_auth_offset + 16], expected_ma):
+            raise ValueError("RADIUS Message-Authenticator doğrulanamadı.")
+    elif resp_code in (CODE_ACCESS_ACCEPT, CODE_ACCESS_CHALLENGE) and not get_settings().is_development:
+        raise ValueError("RADIUS yanıtında Message-Authenticator yok (Blast-RADIUS koruması).")
+
     return resp_code, " ".join(m for m in reply_messages if m), state_hex, role_attrs
 
 
@@ -174,19 +192,21 @@ def map_radius_attributes_to_role(attributes: list[str], mapping: dict[str, str]
     priority = [Role.SUPER_ADMIN, Role.NETWORK_ENGINEER, Role.HELPDESK, Role.READ_ONLY]
     normalized_attrs = [a.strip().lower() for a in attributes if a.strip()]
 
+    def _tokens(value: str) -> list[str]:
+        return [t for t in re.split(r"[=,;:\s]+", value) if t]
+
     matched: set[Role] = set()
     for group_key, role_str in (mapping or {}).items():
         target = (group_key or "").strip().lower()
-        if not target:
+        target_tokens = _tokens(target)
+        if not target_tokens:
             continue
         for attr in normalized_attrs:
-            # Match exact, CN=..., key=value (e.g. shell:roles=..., cisco-av-pair=...), or substring token
-            if (
-                attr == target
-                or f"cn={target}," in attr
-                or f"={target}" in attr
-                or attr.endswith(f":{target}")
-                or target in attr.split(",")
+            # Whole-token match only (exact value, or the group name as complete tokens inside CN=..., key=value lists)
+            attr_tokens = _tokens(attr)
+            n = len(target_tokens)
+            if attr == target or any(
+                attr_tokens[i : i + n] == target_tokens for i in range(len(attr_tokens) - n + 1)
             ):
                 try:
                     matched.add(Role(role_str))

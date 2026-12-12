@@ -1,13 +1,25 @@
 from datetime import datetime, timedelta, timezone
+import hmac
+import logging
 import secrets
 from time import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from app.api.deps import bearer_scheme, get_client_ip, get_current_user
+from app.api.deps import (
+    bearer_scheme,
+    get_client_ip,
+    get_current_user,
+    register_session,
+    revoke_user_sessions,
+    store_lock,
+    throttle_check,
+    throttle_clear,
+    throttle_hit,
+)
 from app.config import get_settings
 from app.core.ldap_auth import authenticate_ad_user
 from app.core.mailer import send_otp_email
@@ -33,6 +45,7 @@ from app.schemas.auth import (
 from app.services.logging_service import log_audit, log_auth
 from app.services.scope_service import set_user_device_scope
 from app.services.settings_service import (
+    SecretDecryptError,
     get_ad_settings,
     get_radius_settings,
     get_security_settings,
@@ -40,6 +53,140 @@ from app.services.settings_service import (
 )
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+logger = logging.getLogger("cisco_web_manager.auth")
+
+
+def _decrypted_settings(loader, db: Session, **kwargs) -> dict:
+    """Load settings that need a vault decrypt; a wrong/rotated vault key fails closed with a clear 503."""
+    try:
+        return loader(db, **kwargs).model_dump()
+    except SecretDecryptError:
+        logger.error("Vault decrypt failed while loading auth settings; check VAULT_MASTER_KEY")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Kimlik doğrulama ayarları okunamadı (vault anahtarı). Sistem yöneticinize başvurun.",
+        )
+
+GENERIC_LOGIN_ERROR = "Kullanıcı adı veya şifre hatalı."
+IP_FAIL_LIMIT = 20  # failed logins per client IP per window
+USER_FAIL_LIMIT = 10  # failed logins per username per window
+THROTTLE_WINDOW_SECONDS = 300
+CHANGE_PW_FAIL_LIMIT = 5
+CHANGE_PW_WINDOW_SECONDS = 900
+OTP_TTL_SECONDS = 300
+
+_dummy_hash: str | None = None
+
+
+def _dummy_verify(password: str) -> None:
+    """Burn an Argon2 verification so unknown users cost the same as wrong passwords."""
+    global _dummy_hash
+    if _dummy_hash is None:
+        _dummy_hash = hash_password("dummy-password-for-timing")
+    verify_password(password, _dummy_hash)
+
+
+def _is_break_glass(auth_source: str, username: str) -> bool:
+    return auth_source == "local" and username.strip().lower() == get_settings().INIT_ADMIN_USERNAME.strip().lower()
+
+
+def _external_name(raw: str) -> str:
+    return raw.strip().split("\\")[-1].split("@")[0].strip().lower()
+
+
+def _find_users_ci(db: Session, username: str) -> list[User]:
+    return list(
+        db.scalars(select(User).where(func.lower(User.username) == username.strip().lower()).order_by(User.id)).all()
+    )
+
+
+def _register_failure(
+    db: Session,
+    *,
+    ip: str,
+    source: str,
+    name: str,
+    row: User | None,
+    sec_cfg,
+    now: datetime,
+) -> bool:
+    """Count a failed credential check (IP/username throttle + atomic DB counter). Returns True if the row got locked."""
+    break_glass = row is not None and _is_break_glass(row.auth_source, row.username)
+    throttle_hit("ip", ip, THROTTLE_WINDOW_SECONDS)
+    if not break_glass and not _is_break_glass(source, name):
+        throttle_hit("user", f"{source}:{name}", THROTTLE_WINDOW_SECONDS)
+    if row is None:
+        return False
+    db.execute(
+        update(User).where(User.id == row.id).values(failed_login_attempts=User.failed_login_attempts + 1)
+    )
+    db.commit()
+    db.refresh(row)
+    if not break_glass and row.failed_login_attempts >= sec_cfg.max_failed_logins:
+        row.locked_until = now + timedelta(minutes=sec_cfg.lockout_minutes)
+        db.commit()
+        return True
+    return False
+
+
+def _raise_if_locked(db: Session, user: User, ip: str, now: datetime) -> None:
+    if not user.locked_until or _is_break_glass(user.auth_source, user.username):
+        return
+    locked_until = user.locked_until
+    if locked_until.tzinfo is None:
+        locked_until = locked_until.replace(tzinfo=timezone.utc)
+    if locked_until > now:
+        remaining_min = max(1, int((locked_until - now).total_seconds() // 60) + 1)
+        log_auth(
+            db,
+            username=user.username,
+            auth_source=user.auth_source,
+            ip_address=ip,
+            event_type="account_locked",
+            details=f"Kilitli hesap giriş denemesi ({remaining_min} dk kaldı).",
+            success=False,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_423_LOCKED,
+            detail=f"Çok fazla başarısız deneme. Hesap {remaining_min} dakika boyunca kilitli.",
+        )
+    user.locked_until = None
+    user.failed_login_attempts = 0
+    db.commit()
+
+
+def _check_external_rows(db: Session, rows: list[User], source: str, name: str, ip: str) -> User | None:
+    """Return the existing same-source row; refuse on any foreign-source or inactive case variant."""
+    if any(r.auth_source != source for r in rows):
+        log_auth(
+            db,
+            username=name,
+            auth_source=source,
+            ip_address=ip,
+            event_type="login_failed",
+            details="Aynı kullanıcı adıyla farklı kimlik kaynağına ait hesap mevcut; giriş reddedildi.",
+            success=False,
+        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=GENERIC_LOGIN_ERROR)
+    if any(not r.is_active for r in rows):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Hesabınız pasif durumda.")
+    return rows[0] if rows else None
+
+
+def _store_challenge(ident: str, token: str, data: dict) -> None:
+    """Keep at most one live OTP challenge per user: issuing a new one invalidates the previous."""
+    store = get_state_store()
+    with store_lock(f"otp_issue:{ident}"):
+        prev = store.get_json(f"otp_user:{ident}")
+        if prev and prev.get("token"):
+            store.delete(f"otp:{prev['token']}")
+        data = {**data, "exp": time() + OTP_TTL_SECONDS, "ident": ident}
+        store.set_json(f"otp:{token}", data, ttl_seconds=OTP_TTL_SECONDS)
+        store.set_json(f"otp_user:{ident}", {"token": token}, ttl_seconds=OTP_TTL_SECONDS)
+
+
+def _remaining_ttl(challenge: dict) -> int:
+    return max(1, int(challenge.get("exp", time() + OTP_TTL_SECONDS) - time()))
 
 
 @router.get("/methods")
@@ -73,9 +220,10 @@ def _resolve_and_provision_radius_user(
     role_source: str,
     ip: str,
 ) -> User:
-    existing = db.scalar(select(User).where(User.username == username))
-    if existing and not existing.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Hesabınız pasif durumda.")
+    username = _external_name(username)
+    if not username:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=GENERIC_LOGIN_ERROR)
+    existing = _check_external_rows(db, _find_users_ci(db, username), "radius", username, ip)
 
     resolved_role: str | None = mapped_role.value if mapped_role else None
     if not resolved_role and role_source == "attribute_or_existing" and existing:
@@ -158,6 +306,7 @@ def _issue_session_response(db: Session, user: User, idle_minutes: int) -> Login
         {"uid": user.id, "last_seen": int(time())},
         ttl_seconds=idle_minutes * 60,
     )
+    register_session(user.id, sid)
     user.last_login_at = datetime.now(timezone.utc)
     user.failed_login_attempts = 0
     user.locked_until = None
@@ -179,15 +328,29 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     now = datetime.now(timezone.utc)
 
     user: User | None = None
+    source = payload.auth_source
+    lookup_name = payload.username.strip().lower() if source == "local" else _external_name(payload.username)
+    if not lookup_name:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=GENERIC_LOGIN_ERROR)
 
-    if payload.auth_source == "radius":
-        radius_cfg = get_radius_settings(db, decrypt_secret_value=True).model_dump()
+    # Throttle before any credential check (break-glass admin is only throttled per IP, never locked per account)
+    throttle_check("ip", ip, IP_FAIL_LIMIT)
+    if not _is_break_glass(source, lookup_name):
+        throttle_check("user", f"{source}:{lookup_name}", USER_FAIL_LIMIT)
+
+    if source == "radius":
+        existing_rows = _find_users_ci(db, lookup_name)
+        same_source = next((r for r in existing_rows if r.auth_source == "radius"), None)
+        if same_source:
+            _raise_if_locked(db, same_source, ip, now)
+        radius_cfg = _decrypted_settings(get_radius_settings, db, decrypt_secret_value=True)
         rad_res = authenticate_radius_user(payload.username, payload.password, radius_cfg)
 
         if rad_res.status == "challenge":
             challenge_token = secrets.token_urlsafe(32)
-            get_state_store().set_json(
-                f"otp:{challenge_token}",
+            _store_challenge(
+                f"radius:{lookup_name}",
+                challenge_token,
                 {
                     "type": "radius",
                     "username": payload.username.strip(),
@@ -195,7 +358,6 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
                     "attempts": 0,
                     "auth_source": "radius",
                 },
-                ttl_seconds=300,
             )
             log_auth(
                 db,
@@ -224,9 +386,13 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
                 details=rad_res.error or "RADIUS doğrulama başarısız.",
                 success=False,
             )
+            if rad_res.status != "error":
+                _register_failure(
+                    db, ip=ip, source="radius", name=lookup_name, row=same_source, sec_cfg=sec_cfg, now=now
+                )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=rad_res.error or "RADIUS kimlik doğrulaması başarısız.",
+                detail="RADIUS kimlik doğrulaması başarısız.",
             )
 
         user = _resolve_and_provision_radius_user(
@@ -247,7 +413,11 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         )
         return _issue_session_response(db, user, sec_cfg.idle_timeout_minutes)
 
-    if payload.auth_source == "ad":
+    if source == "ad":
+        existing_rows = _find_users_ci(db, lookup_name)
+        same_source = next((r for r in existing_rows if r.auth_source == "ad"), None)
+        if same_source:
+            _raise_if_locked(db, same_source, ip, now)
         ad_cfg = get_ad_settings(db).model_dump()
         ad_res = authenticate_ad_user(payload.username, payload.password, ad_cfg)
         if not ad_res.success:
@@ -257,19 +427,23 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
                 auth_source="ad",
                 ip_address=ip,
                 event_type="ad_error",
-                details=ad_res.error or "AD doğrulama başarısız.",
+                details=ad_res.internal_error or ad_res.error or "AD doğrulama başarısız.",
                 success=False,
             )
+            _register_failure(db, ip=ip, source="ad", name=lookup_name, row=same_source, sec_cfg=sec_cfg, now=now)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=ad_res.error or "Active Directory kimlik doğrulaması başarısız.",
             )
 
-        # Sync or provision AD user in local DB
-        user = db.scalar(select(User).where(User.username == ad_res.username))
+        # Sync or provision AD user in local DB (canonical lowercase username; never touch foreign-source rows)
+        ad_username = _external_name(ad_res.username)
+        if not ad_username:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=GENERIC_LOGIN_ERROR)
+        user = _check_external_rows(db, _find_users_ci(db, ad_username), "ad", ad_username, ip)
         if not user:
             user = User(
-                username=ad_res.username,
+                username=ad_username,
                 email=ad_res.email,
                 full_name=ad_res.full_name,
                 role=ad_res.mapped_role.value,
@@ -294,16 +468,19 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
                     summary=f"Yeni AD kullanıcısı 0 cihaz yetkisiyle oluşturuldu ({user.role}); yönetici onayı/cihaz ataması bekleniyor.",
                 )
         else:
-            if not user.is_active:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Hesabınız pasif durumda.")
             user.role = ad_res.mapped_role.value
             user.email = ad_res.email or user.email
             user.full_name = ad_res.full_name or user.full_name
             db.commit()
             db.refresh(user)
     else:
-        user = db.scalar(select(User).where(User.username == payload.username))
-        if not user or user.auth_source != "local":
+        local_rows = [r for r in _find_users_ci(db, lookup_name) if r.auth_source == "local"]
+        user = next((r for r in local_rows if r.username == payload.username.strip()), None) or (
+            local_rows[0] if local_rows else None
+        )
+        if not user:
+            _dummy_verify(payload.password)
+            _register_failure(db, ip=ip, source="local", name=lookup_name, row=None, sec_cfg=sec_cfg, now=now)
             log_auth(
                 db,
                 username=payload.username,
@@ -315,7 +492,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Kullanıcı adı veya şifre hatalı.",
+                detail=GENERIC_LOGIN_ERROR,
             )
 
         if not user.is_active:
@@ -330,35 +507,14 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             )
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Hesabınız pasif durumda.")
 
-        # Check brute-force lock
-        if user.locked_until:
-            locked_until = user.locked_until
-            if locked_until.tzinfo is None:
-                locked_until = locked_until.replace(tzinfo=timezone.utc)
-            if locked_until > now:
-                remaining_min = max(1, int((locked_until - now).total_seconds() // 60) + 1)
-                log_auth(
-                    db,
-                    username=user.username,
-                    auth_source="local",
-                    ip_address=ip,
-                    event_type="account_locked",
-                    details=f"Kilitli hesap giriş denemesi ({remaining_min} dk kaldı).",
-                    success=False,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_423_LOCKED,
-                    detail=f"Çok fazla başarısız deneme. Hesap {remaining_min} dakika boyunca kilitli.",
-                )
-            else:
-                user.locked_until = None
-                user.failed_login_attempts = 0
+        # Check brute-force lock (the break-glass admin is never account-locked)
+        _raise_if_locked(db, user, ip, now)
 
         if not user.password_hash or not verify_password(payload.password, user.password_hash):
-            user.failed_login_attempts += 1
-            if user.failed_login_attempts >= sec_cfg.max_failed_logins:
-                user.locked_until = now + timedelta(minutes=sec_cfg.lockout_minutes)
-                db.commit()
+            locked = _register_failure(
+                db, ip=ip, source="local", name=lookup_name, row=user, sec_cfg=sec_cfg, now=now
+            )
+            if locked:
                 log_auth(
                     db,
                     username=user.username,
@@ -372,20 +528,18 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
                     status_code=status.HTTP_423_LOCKED,
                     detail=f"{sec_cfg.max_failed_logins} başarısız deneme nedeniyle hesap {sec_cfg.lockout_minutes} dakika kilitlendi.",
                 )
-            db.commit()
-            remaining_tries = sec_cfg.max_failed_logins - user.failed_login_attempts
             log_auth(
                 db,
                 username=user.username,
                 auth_source="local",
                 ip_address=ip,
                 event_type="login_failed",
-                details=f"Hatalı şifre (Kalan hak: {remaining_tries}).",
+                details=f"Hatalı şifre (Başarısız deneme sayısı: {user.failed_login_attempts}).",
                 success=False,
             )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Kullanıcı adı veya şifre hatalı. (Kalan deneme hakkı: {remaining_tries})",
+                detail=GENERIC_LOGIN_ERROR,
             )
 
     # Check if Email 2FA is required (global policy with optional local admin exemption, or per-user)
@@ -397,11 +551,34 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     )
     requires_2fa = bool((sec_cfg.enforce_2fa_globally and not is_exempt_admin) or user.two_factor_enabled)
     if requires_2fa:
+        smtp_cfg = _decrypted_settings(get_smtp_settings, db, decrypt_password=True)
+        if not app_cfg.is_development and (
+            not smtp_cfg.get("enabled") or not (smtp_cfg.get("host") or "").strip()
+        ):
+            log_auth(
+                db,
+                username=user.username,
+                auth_source=user.auth_source,
+                ip_address=ip,
+                event_type="2fa_failed",
+                details="SMTP yapılandırılmamış; 2FA kodu gönderilemedi.",
+                success=False,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="SMTP yapılandırılmamış. 2FA doğrulama kodu gönderilemiyor; lütfen sistem yöneticinize başvurun.",
+            )
         otp_code = generate_otp_code(6)
         challenge_token = secrets.token_urlsafe(32)
-        store = get_state_store()
-        store.set_json(
-            f"otp:{challenge_token}",
+        sent, dev_hint = send_otp_email(user.email, otp_code, smtp_cfg)
+        if not sent:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="2FA doğrulama e-postası gönderilemedi. SMTP ayarlarını kontrol edin.",
+            )
+        _store_challenge(
+            f"uid:{user.id}",
+            challenge_token,
             {
                 "type": "email",
                 "uid": user.id,
@@ -410,15 +587,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
                 "attempts": 0,
                 "auth_source": user.auth_source,
             },
-            ttl_seconds=300,  # 5 minutes
         )
-        smtp_cfg = get_smtp_settings(db, decrypt_password=True).model_dump()
-        sent, dev_hint = send_otp_email(user.email, otp_code, smtp_cfg)
-        if not sent:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="2FA doğrulama e-postası gönderilemedi. SMTP ayarlarını kontrol edin.",
-            )
         log_auth(
             db,
             username=user.username,
@@ -454,95 +623,136 @@ def verify_2fa(payload: Verify2FARequest, request: Request, db: Session = Depend
     ip = get_client_ip(request)
     store = get_state_store()
     key = f"otp:{payload.challenge_token}"
-    challenge = store.get_json(key)
-    if not challenge:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Doğrulama kodunun süresi dolmuş veya geçersiz. Tekrar giriş yapın.",
-        )
-
     sec_cfg = get_security_settings(db)
+    now = datetime.now(timezone.utc)
+    throttle_check("ip", ip, IP_FAIL_LIMIT)
 
-    # Branch 1: RADIUS Access-Challenge OTP Verification
-    if challenge.get("type") == "radius":
-        radius_cfg = get_radius_settings(db, decrypt_secret_value=True).model_dump()
-        rad_res = authenticate_radius_user(
-            challenge["username"],
-            payload.code.strip(),
-            radius_cfg,
-            state_hex=challenge.get("state_hex") or None,
-        )
-        if rad_res.status == "challenge":
-            challenge["state_hex"] = rad_res.state_hex
-            store.set_json(key, challenge, ttl_seconds=300)
-            return LoginResponse(
-                requires_2fa=True,
-                challenge_type="radius",
-                challenge_token=payload.challenge_token,
-                idle_timeout_minutes=sec_cfg.idle_timeout_minutes,
-                message=rad_res.reply_message or "Ek doğrulama kodunu giriniz.",
+    # The attempt counter is a read-modify-write: serialise it per challenge (RADIUS lock covers the network round-trip)
+    with store_lock(f"verify:{payload.challenge_token}", ttl_seconds=70, wait_seconds=5.0):
+        challenge = store.get_json(key)
+        if not challenge:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Doğrulama kodunun süresi dolmuş veya geçersiz. Tekrar giriş yapın.",
             )
+        ident = challenge.get("ident", "")
 
-        if rad_res.status != "accept":
+        # Branch 1: RADIUS Access-Challenge OTP Verification
+        if challenge.get("type") == "radius":
+            r_name = _external_name(challenge["username"])
+            throttle_check("user", f"radius:{r_name}", USER_FAIL_LIMIT)
+            r_row = next((r for r in _find_users_ci(db, r_name) if r.auth_source == "radius"), None)
+            if r_row:
+                _raise_if_locked(db, r_row, ip, now)
+            radius_cfg = _decrypted_settings(get_radius_settings, db, decrypt_secret_value=True)
+            rad_res = authenticate_radius_user(
+                challenge["username"],
+                payload.code.strip(),
+                radius_cfg,
+                state_hex=challenge.get("state_hex") or None,
+            )
+            if rad_res.status == "challenge":
+                challenge["state_hex"] = rad_res.state_hex
+                store.set_json(key, challenge, ttl_seconds=_remaining_ttl(challenge))
+                return LoginResponse(
+                    requires_2fa=True,
+                    challenge_type="radius",
+                    challenge_token=payload.challenge_token,
+                    idle_timeout_minutes=sec_cfg.idle_timeout_minutes,
+                    message=rad_res.reply_message or "Ek doğrulama kodunu giriniz.",
+                )
+
+            if rad_res.status != "accept":
+                challenge["attempts"] = int(challenge.get("attempts", 0)) + 1
+                if challenge["attempts"] >= 5:
+                    store.delete(key)
+                    store.delete(f"otp_user:{ident}")
+                    detail = "Çok fazla hatalı RADIUS 2FA denemesi. Giriş iptal edildi."
+                else:
+                    store.set_json(key, challenge, ttl_seconds=_remaining_ttl(challenge))
+                    detail = "RADIUS 2FA kodu doğrulanamadı."
+                if rad_res.status != "error":
+                    _register_failure(
+                        db, ip=ip, source="radius", name=r_name, row=r_row, sec_cfg=sec_cfg, now=now
+                    )
+                log_auth(
+                    db,
+                    username=challenge["username"],
+                    auth_source="radius",
+                    ip_address=ip,
+                    event_type="2fa_failed",
+                    details=rad_res.error or detail,
+                    success=False,
+                )
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+
+            store.delete(key)
+            store.delete(f"otp_user:{ident}")
+            user = _resolve_and_provision_radius_user(
+                db,
+                username=rad_res.username,
+                mapped_role=rad_res.mapped_role,
+                role_source=radius_cfg.get("role_source", "attribute_or_existing"),
+                ip=ip,
+            )
+            log_auth(
+                db,
+                username=user.username,
+                auth_source="radius",
+                ip_address=ip,
+                event_type="2fa_success",
+                details=f"RADIUS 2FA doğrulaması başarılı ({rad_res.server_used}).",
+                success=True,
+            )
+            return _issue_session_response(db, user, sec_cfg.idle_timeout_minutes)
+
+        # Branch 2: Email OTP Verification
+        user = db.get(User, challenge["uid"])
+        if user:
+            _raise_if_locked(db, user, ip, now)
+        if not hmac.compare_digest(str(challenge["code"]).encode(), payload.code.strip().encode()):
             challenge["attempts"] = int(challenge.get("attempts", 0)) + 1
             if challenge["attempts"] >= 5:
                 store.delete(key)
-                detail = "Çok fazla hatalı RADIUS 2FA denemesi. Giriş iptal edildi."
+                store.delete(f"otp_user:{ident}")
+                detail = "Çok fazla hatalı 2FA kodu girildi. Giriş iptal edildi."
             else:
-                store.set_json(key, challenge, ttl_seconds=300)
-                detail = rad_res.error or "RADIUS 2FA kodu doğrulanamadı."
+                store.set_json(key, challenge, ttl_seconds=_remaining_ttl(challenge))
+                detail = "Doğrulama kodu hatalı."
+            # Failed OTPs count per user across challenges, into the same lockout as password failures
+            locked = False
+            if user:
+                locked = _register_failure(
+                    db,
+                    ip=ip,
+                    source=user.auth_source,
+                    name=user.username.lower(),
+                    row=user,
+                    sec_cfg=sec_cfg,
+                    now=now,
+                )
+            else:
+                throttle_hit("ip", ip, THROTTLE_WINDOW_SECONDS)
+            if locked:
+                store.delete(key)
+                store.delete(f"otp_user:{ident}")
+                detail = f"{sec_cfg.max_failed_logins} başarısız deneme nedeniyle hesap {sec_cfg.lockout_minutes} dakika kilitlendi."
             log_auth(
                 db,
                 username=challenge["username"],
-                auth_source="radius",
+                auth_source=challenge.get("auth_source", "local"),
                 ip_address=ip,
                 event_type="2fa_failed",
                 details=detail,
                 success=False,
             )
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED if locked else status.HTTP_401_UNAUTHORIZED,
+                detail=detail,
+            )
 
         store.delete(key)
-        user = _resolve_and_provision_radius_user(
-            db,
-            username=rad_res.username,
-            mapped_role=rad_res.mapped_role,
-            role_source=radius_cfg.get("role_source", "attribute_or_existing"),
-            ip=ip,
-        )
-        log_auth(
-            db,
-            username=user.username,
-            auth_source="radius",
-            ip_address=ip,
-            event_type="2fa_success",
-            details=f"RADIUS 2FA doğrulaması başarılı ({rad_res.server_used}).",
-            success=True,
-        )
-        return _issue_session_response(db, user, sec_cfg.idle_timeout_minutes)
-
-    # Branch 2: Email OTP Verification
-    if challenge["code"] != payload.code.strip():
-        challenge["attempts"] = int(challenge.get("attempts", 0)) + 1
-        if challenge["attempts"] >= 5:
-            store.delete(key)
-            detail = "Çok fazla hatalı 2FA kodu girildi. Giriş iptal edildi."
-        else:
-            store.set_json(key, challenge, ttl_seconds=300)
-            detail = "Doğrulama kodu hatalı."
-        log_auth(
-            db,
-            username=challenge["username"],
-            auth_source=challenge.get("auth_source", "local"),
-            ip_address=ip,
-            event_type="2fa_failed",
-            details=detail,
-            success=False,
-        )
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
-
-    store.delete(key)
-    user = db.get(User, challenge["uid"])
+        store.delete(f"otp_user:{ident}")
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Kullanıcı bulunamadı.")
 
@@ -594,6 +804,7 @@ def me(current_user: User = Depends(get_current_user)):
 def change_password(
     payload: ChangePasswordRequest,
     request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -602,11 +813,21 @@ def change_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Active Directory kullanıcılarının şifreleri AD üzerinden değiştirilmelidir.",
         )
+    throttle_check("chpw", str(current_user.id), CHANGE_PW_FAIL_LIMIT)
     if not current_user.password_hash or not verify_password(payload.current_password, current_user.password_hash):
+        throttle_hit("chpw", str(current_user.id), CHANGE_PW_WINDOW_SECONDS)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Mevcut şifre hatalı.")
+    throttle_clear("chpw", str(current_user.id))
 
     current_user.password_hash = hash_password(payload.new_password)
     db.commit()
+    keep_sid = None
+    if credentials:
+        try:
+            keep_sid = decode_access_token(credentials.credentials).get("sid")
+        except Exception:
+            keep_sid = None
+    revoke_user_sessions(current_user.id, keep_sid=keep_sid)
     log_audit(
         db,
         user_id=current_user.id,

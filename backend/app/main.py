@@ -3,7 +3,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
@@ -27,14 +28,24 @@ from app.api import (
     vlans,
 )
 from app.models import approval as _approval_model  # noqa: F401
-from app.config import get_settings
+from app.config import get_settings, validate_startup_settings
 from app.database import Base, SessionLocal, engine
 from app.services.alert_service import collect_health_and_evaluate
 from app.services.backup_service import backup_all_online_devices
+from app.services.command_safety import UnsafeCommandError
 from app.services.seed import seed_initial_data
 from app.services.settings_service import get_backup_settings
 
 logger = logging.getLogger("cisco_web_manager.scheduler")
+
+
+def _run_scheduled_backup():
+    """Runs in a worker thread with its own DB session so the event loop is never blocked."""
+    db = SessionLocal()
+    try:
+        return backup_all_online_devices(db, created_by="scheduler", trigger_type="scheduled")
+    finally:
+        db.close()
 
 
 async def _scheduled_backup_loop() -> None:
@@ -54,7 +65,7 @@ async def _scheduled_backup_loop() -> None:
                 cfg = get_backup_settings(db)
                 if cfg.scheduled_enabled and cfg.schedule_time == hhmm:
                     last_run_date = today
-                    stats = backup_all_online_devices(db, created_by="scheduler", trigger_type="scheduled")
+                    stats = await asyncio.to_thread(_run_scheduled_backup)
                     logger.info("Scheduled config backup completed: %s", stats)
             finally:
                 db.close()
@@ -109,7 +120,8 @@ async def lifespan(_: FastAPI):
 
 def create_app() -> FastAPI:
     cfg = get_settings()
-    is_prod = cfg.ENVIRONMENT.lower() == "production"
+    validate_startup_settings(cfg)
+    is_prod = not cfg.is_development
     app = FastAPI(
         title=cfg.APP_NAME,
         description="Kurumsal Cisco Ağ Yönetim ve Otomasyon Platformu API",
@@ -127,6 +139,10 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(UnsafeCommandError)
+    async def _unsafe_command_handler(_: Request, exc: UnsafeCommandError):
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @app.get("/api/health", tags=["Health"])
     def health():

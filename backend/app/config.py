@@ -18,6 +18,8 @@ class Settings(BaseSettings):
 
     JWT_SECRET_KEY: str = "dev-only-change-me-in-production-super-secret-key"
     VAULT_MASTER_KEY: str = ""
+    VAULT_MASTER_KEY_OLD: str = ""
+    SSH_HOST_KEY_POLICY: str = "tofu"
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
     IDLE_TIMEOUT_MINUTES: int = 30
@@ -33,8 +35,57 @@ class Settings(BaseSettings):
     SEED_DEMO_DATA: bool = True
 
     @property
+    def is_development(self) -> bool:
+        return self.ENVIRONMENT.strip().lower() == "development"
+
+    @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+
+DEFAULT_JWT_SECRET_KEY = "dev-only-change-me-in-production-super-secret-key"
+DEFAULT_INIT_ADMIN_PASSWORD = "Admin123!"
+
+
+def validate_startup_settings(settings: Settings) -> None:
+    """Refuse to start outside development with built-in / weak secrets or demo data enabled."""
+    if settings.is_development:
+        return
+
+    problems: list[str] = []
+
+    jwt_key = settings.JWT_SECRET_KEY.strip()
+    if (
+        not jwt_key
+        or jwt_key == DEFAULT_JWT_SECRET_KEY
+        or len(jwt_key) < 32
+        or jwt_key.upper().startswith("CHANGE_ME")
+    ):
+        problems.append("JWT_SECRET_KEY varsayılan/boş/32 karakterden kısa veya CHANGE_ME ile başlıyor")
+
+    vault_key = settings.VAULT_MASTER_KEY.strip()
+    if not vault_key:
+        problems.append("VAULT_MASTER_KEY boş")
+    else:
+        try:
+            from cryptography.fernet import Fernet
+
+            Fernet(vault_key.encode("utf-8"))
+        except Exception:
+            problems.append("VAULT_MASTER_KEY geçerli bir Fernet anahtarı değil")
+
+    admin_pw = settings.INIT_ADMIN_PASSWORD
+    if admin_pw == DEFAULT_INIT_ADMIN_PASSWORD or admin_pw.strip().upper().startswith("CHANGE_ME"):
+        problems.append("INIT_ADMIN_PASSWORD varsayılan değerde veya CHANGE_ME ile başlıyor")
+
+    if settings.SEED_DEMO_DATA:
+        problems.append("SEED_DEMO_DATA geliştirme dışı ortamda true olamaz")
+
+    if problems:
+        raise RuntimeError(
+            "Güvensiz yapılandırma nedeniyle uygulama başlatılmadı (ENVIRONMENT="
+            f"{settings.ENVIRONMENT!r}): " + "; ".join(problems) + "."
+        )
 
 
 @lru_cache

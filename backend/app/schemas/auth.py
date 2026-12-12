@@ -1,9 +1,11 @@
 from datetime import datetime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.schemas.user import validate_password_strength
 
 
 class LoginRequest(BaseModel):
-    username: str = Field(..., min_length=1, max_length=120)
+    username: str = Field(..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9._@\\ -]+$")
     password: str = Field(..., min_length=1, max_length=200)
     auth_source: str = Field(default="local", pattern="^(local|ad|radius)$")
 
@@ -41,4 +43,6 @@ class LoginResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1)
-    new_password: str = Field(..., min_length=8, max_length=128)
+    new_password: str = Field(..., min_length=10, max_length=128)
+
+    _check_password = field_validator("new_password")(validate_password_strength)

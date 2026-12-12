@@ -1,8 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_client_ip, require_permission
+from app.api.deps import get_client_ip, require_permission, revoke_user_sessions
 from app.config import get_settings
 from app.core.rbac import ROLE_LABELS, Permission, Role
 from app.core.security import hash_password
@@ -15,6 +15,26 @@ from app.services.scope_service import get_user_device_scope, set_user_device_sc
 from app.services.settings_service import get_security_settings
 
 router = APIRouter(prefix="/api/users", tags=["User & RBAC Management"])
+
+
+def _is_break_glass(u: User) -> bool:
+    return u.auth_source == "local" and u.username.strip().lower() == get_settings().INIT_ADMIN_USERNAME.strip().lower()
+
+
+def _other_active_super_admins(db: Session, user: User) -> int:
+    return db.scalar(
+        select(func.count())
+        .select_from(User)
+        .where(User.role == Role.SUPER_ADMIN.value, User.is_active.is_(True), User.id != user.id)
+    ) or 0
+
+
+def _guard_admin_removal(db: Session, user: User, current_user: User, action: str) -> None:
+    """Block deactivating/demoting/deleting the break-glass admin (by others) or the last active super_admin."""
+    if _is_break_glass(user) and user.id != current_user.id:
+        raise HTTPException(status_code=403, detail=f"Break-glass yönetici hesabı için bu işlem yapılamaz ({action}).")
+    if user.role == Role.SUPER_ADMIN.value and user.is_active and _other_active_super_admins(db, user) == 0:
+        raise HTTPException(status_code=400, detail="Son aktif Super Admin hesabı için bu işlem yapılamaz.")
 
 
 def _serialize_user(db: Session, u: User) -> UserOut:
@@ -112,7 +132,7 @@ def create_user(
 ):
     if payload.role not in [r.value for r in Role]:
         raise HTTPException(status_code=400, detail="Geçersiz rol.")
-    if db.scalar(select(User).where(User.username == payload.username)):
+    if db.scalar(select(User).where(func.lower(User.username) == payload.username.strip().lower())):
         raise HTTPException(status_code=400, detail="Bu kullanıcı adı zaten kayıtlı.")
 
     user = User(
@@ -180,6 +200,8 @@ def update_user(
             raise HTTPException(status_code=400, detail="Geçersiz rol.")
         if user.id == current_user.id and payload.role != Role.SUPER_ADMIN.value:
             raise HTTPException(status_code=400, detail="Kendi Super Admin rolünüzü düşüremezsiniz.")
+        if user.role == Role.SUPER_ADMIN.value and payload.role != Role.SUPER_ADMIN.value:
+            _guard_admin_removal(db, user, current_user, "rol düşürme")
         user.role = payload.role
     if payload.email is not None:
         user.email = str(payload.email)
@@ -188,6 +210,8 @@ def update_user(
     if payload.is_active is not None:
         if user.id == current_user.id and not payload.is_active:
             raise HTTPException(status_code=400, detail="Kendi hesabınızı pasif yapamazsınız.")
+        if not payload.is_active and user.is_active:
+            _guard_admin_removal(db, user, current_user, "pasif yapma")
         user.is_active = payload.is_active
     if payload.two_factor_enabled is not None:
         user.two_factor_enabled = payload.two_factor_enabled
@@ -196,6 +220,14 @@ def update_user(
 
     db.commit()
     db.refresh(user)
+
+    # Revoke every live session on privilege/credential change or deactivation
+    if (
+        bool(payload.password)
+        or not user.is_active
+        or user.role != before["role"]
+    ):
+        revoke_user_sessions(user.id)
 
     if payload.restrict_devices is not None or payload.allowed_device_ids is not None:
         cur_restricted, cur_ids = get_user_device_scope(db, user)
@@ -305,9 +337,11 @@ def delete_user(
         raise HTTPException(status_code=404, detail="Kullanıcı bulunamadı.")
     if user.id == current_user.id:
         raise HTTPException(status_code=400, detail="Kendi hesabınızı silemezsiniz.")
+    _guard_admin_removal(db, user, current_user, "silme")
     uname = user.username
     db.delete(user)
     db.commit()
+    revoke_user_sessions(user_id)
     log_audit(
         db,
         user_id=current_user.id,
