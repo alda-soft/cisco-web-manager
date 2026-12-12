@@ -1,7 +1,7 @@
 from app.core.security import decrypt_secret
 from app.drivers.base import BaseCiscoDriver, DeviceCredentials
 from app.drivers.mock_driver import MockCiscoDriver
-from app.drivers.netmiko_driver import NetmikoCiscoDriver
+from app.drivers.netmiko_driver import NetmikoCiscoDriver, validate_device_type
 from app.models.device import CredentialProfile, Device
 
 
@@ -81,4 +81,5 @@ def get_driver_for_test(
 ) -> BaseCiscoDriver:
     if driver_mode == "mock":
         return MockCiscoDriver(creds, hostname=hostname)
+    validate_device_type(creds.device_type)  # ValueError for telnet/unknown types
     return NetmikoCiscoDriver(creds)

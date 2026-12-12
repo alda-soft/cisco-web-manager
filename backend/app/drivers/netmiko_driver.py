@@ -5,10 +5,12 @@ from typing import Any
 
 from netmiko import ConnectHandler
 
+from app.services.host_key_service import verify_host_key
 from app.drivers.base import (
     AclRuleEntry,
     ArpEntry,
     BaseCiscoDriver,
+    cap_output,
     BgpNeighborEntry,
     BgpSummaryData,
     CommandExecResult,
@@ -45,6 +47,64 @@ def _shorten_port_name(name: str) -> str:
     return name
 
 
+def parse_switchport_admin_modes(output: str) -> dict[str, str]:
+    """Parse `show interfaces switchport` into {port name: administrative mode (lowercase)}.
+
+    Ports without an "Administrative Mode" line (e.g. routed, "Switchport: Disabled") are omitted.
+    Keys are stored under both the raw and the shortened interface name.
+    """
+    modes: dict[str, str] = {}
+    current = ""
+    for line in output.splitlines():
+        m = re.match(r"^\s*Name:\s*(\S+)", line)
+        if m:
+            current = m.group(1)
+            continue
+        m = re.match(r"^\s*Administrative Mode:\s*(.+?)\s*$", line, re.IGNORECASE)
+        if m and current:
+            mode = m.group(1).lower()
+            modes[current] = mode
+            modes[_shorten_port_name(current)] = mode
+    return modes
+
+
+ALLOWED_DEVICE_TYPES = ("cisco_ios", "cisco_xe", "cisco_nxos")
+CONFIG_ERROR_PATTERN = r"% ?(Invalid|Incomplete|Ambiguous)"
+
+
+def validate_device_type(device_type: str) -> str:
+    """Only SSH device types are allowed; netmiko's *_telnet variants would send credentials in clear text."""
+    if device_type not in ALLOWED_DEVICE_TYPES:
+        raise ValueError(
+            f"Desteklenmeyen device_type '{device_type}'. İzin verilenler: {', '.join(ALLOWED_DEVICE_TYPES)}"
+        )
+    return device_type
+
+
+class _CappedConnection:
+    """Thin proxy over a netmiko connection that caps oversized command output."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    def __enter__(self) -> "_CappedConnection":
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._conn.__exit__(*exc)
+
+    def send_command(self, *args: Any, **kwargs: Any) -> Any:
+        out = self._conn.send_command(*args, **kwargs)
+        return cap_output(out) if isinstance(out, str) else out
+
+    def send_config_set(self, *args: Any, **kwargs: Any) -> Any:
+        out = self._conn.send_config_set(*args, **kwargs)
+        return cap_output(out) if isinstance(out, str) else out
+
+
 class NetmikoCiscoDriver(BaseCiscoDriver):
     """Production Cisco IOS / IOS-XE / NX-OS driver using Netmiko + TextFSM (with regex fallbacks)."""
 
@@ -69,17 +129,32 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
             params["disabled_algorithms"] = {}
         return params
 
+    def _connect(self) -> _CappedConnection:
+        """Validate device type, pin/verify the SSH host key (no credentials sent yet), then connect."""
+        validate_device_type(self.creds.device_type)
+        verify_host_key(self.creds.host, self.creds.port, legacy_ssh=self.creds.legacy_ssh)
+        return _CappedConnection(ConnectHandler(**self._conn_params()))
+
+    def _send_config(self, conn: Any, commands: list[str]) -> Any:
+        self._check_lines(commands)
+        return conn.send_config_set(commands, error_pattern=CONFIG_ERROR_PATTERN)
+
     def _ensure_enable(self, conn: Any) -> None:
-        try:
-            if not conn.check_enable_mode():
-                conn.enable()
-        except Exception:
-            self._ensure_enable(conn)
+        last_exc: Exception | None = None
+        for _ in range(2):  # one attempt + at most one retry
+            try:
+                if not conn.check_enable_mode():
+                    conn.enable()
+                return
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
     def test_connection(self) -> ConnectionTestResult:
         start = time.perf_counter()
         try:
-            with ConnectHandler(**self._conn_params()) as conn:
+            with self._connect() as conn:
                 self._ensure_enable(conn)
                 prompt = conn.find_prompt().rstrip("#>")
                 version_out = conn.send_command("show version", use_textfsm=True)
@@ -122,6 +197,12 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         except Exception:
             pass
 
+        admin_modes: dict[str, str] = {}
+        try:
+            admin_modes = parse_switchport_admin_modes(str(conn.send_command("show interfaces switchport")))
+        except Exception:
+            pass
+
         mac_by_port: dict[str, list[str]] = {}
         try:
             mac_data = conn.send_command("show mac address-table", use_textfsm=True)
@@ -151,6 +232,11 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
                 vlan = str(row.get("vlan_id") or row.get("vlan") or "1")
                 status = (row.get("status") or "notconnect").lower()
                 mode = "trunk" if vlan.lower() == "trunk" else ("routed" if vlan.lower() == "routed" else "access")
+                # Administrative mode keeps a down/disabled trunk reported as trunk (operational Vlan column
+                # only says "trunk" while the link is up). Falls back to the column when unavailable.
+                if admin_modes.get(raw_name, admin_modes.get(short_name)) == "trunk":
+                    mode = "trunk"
+                    vlan = "trunk"
                 admin_status = "down" if status == "disabled" else "up"
                 type_str = str(row.get("type", "")).lower()
 
@@ -225,18 +311,18 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         return vlans
 
     def get_ports(self) -> list[PortData]:
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             return self._parse_ports_from_conn(conn)
 
     def get_vlans(self) -> list[VlanData]:
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             return self._parse_vlans_from_conn(conn)
 
     def get_ports_and_vlans(self) -> tuple[list[PortData], list[VlanData]]:
         """Read ports, PoE, MACs, and VLANs in ONE single SSH connection."""
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             ports = self._parse_ports_from_conn(conn)
             vlans = self._parse_vlans_from_conn(conn)
@@ -244,7 +330,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def get_mac_table(self) -> list[MacEntry]:
         entries: list[MacEntry] = []
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             data = conn.send_command("show mac address-table", use_textfsm=True)
             if isinstance(data, list):
@@ -266,7 +352,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def get_arp_table(self) -> list[ArpEntry]:
         entries: list[ArpEntry] = []
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             data = conn.send_command("show ip arp", use_textfsm=True)
             if isinstance(data, list):
@@ -284,7 +370,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         return entries
 
     def get_running_config(self) -> str:
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             return str(conn.send_command("show running-config"))
 
@@ -297,11 +383,12 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         vlan_id: int | None = None,
         admin_state: str | None = None,
     ) -> CommandExecResult:
+        self._check_lines(commands)
         start = time.perf_counter()
         try:
-            with ConnectHandler(**self._conn_params()) as conn:
+            with self._connect() as conn:
                 self._ensure_enable(conn)
-                output = conn.send_config_set(commands)
+                output = self._send_config(conn, commands)
             return CommandExecResult(
                 success=True,
                 commands=commands,
@@ -318,35 +405,38 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def create_vlan(self, vlan_id: int, name: str) -> CommandExecResult:
         commands = [f"vlan {vlan_id}", f"name {name}", "exit"]
+        self._check_lines(commands)
         start = time.perf_counter()
         try:
-            with ConnectHandler(**self._conn_params()) as conn:
+            with self._connect() as conn:
                 self._ensure_enable(conn)
-                output = conn.send_config_set(commands)
+                output = self._send_config(conn, commands)
             return CommandExecResult(True, commands, str(output), int((time.perf_counter() - start) * 1000))
         except Exception as exc:
             return CommandExecResult(False, commands, f"VLAN oluşturma hatası: {exc}", int((time.perf_counter() - start) * 1000))
 
     def delete_vlan(self, vlan_id: int) -> CommandExecResult:
         commands = [f"no vlan {vlan_id}"]
+        self._check_lines(commands)
         start = time.perf_counter()
         try:
-            with ConnectHandler(**self._conn_params()) as conn:
+            with self._connect() as conn:
                 self._ensure_enable(conn)
-                output = conn.send_config_set(commands)
+                output = self._send_config(conn, commands)
             return CommandExecResult(True, commands, str(output), int((time.perf_counter() - start) * 1000))
         except Exception as exc:
             return CommandExecResult(False, commands, f"VLAN silme hatası: {exc}", int((time.perf_counter() - start) * 1000))
 
     def reset_poe(self, port_name: str) -> CommandExecResult:
         commands = [f"interface {port_name}", "power inline never", "power inline auto"]
+        self._check_lines(commands)
         start = time.perf_counter()
         try:
-            with ConnectHandler(**self._conn_params()) as conn:
+            with self._connect() as conn:
                 self._ensure_enable(conn)
-                out1 = conn.send_config_set([f"interface {port_name}", "power inline never"])
+                out1 = self._send_config(conn, [f"interface {port_name}", "power inline never"])
                 time.sleep(2)
-                out2 = conn.send_config_set([f"interface {port_name}", "power inline auto"])
+                out2 = self._send_config(conn, [f"interface {port_name}", "power inline auto"])
             return CommandExecResult(
                 success=True,
                 commands=commands,
@@ -364,7 +454,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
     def save_config(self) -> CommandExecResult:
         start = time.perf_counter()
         try:
-            with ConnectHandler(**self._conn_params()) as conn:
+            with self._connect() as conn:
                 self._ensure_enable(conn)
                 output = conn.save_config()
             return CommandExecResult(
@@ -382,11 +472,12 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
             )
 
     def execute_config_commands(self, commands: list[str]) -> CommandExecResult:
+        self._check_lines(commands)
         start = time.perf_counter()
         try:
-            with ConnectHandler(**self._conn_params()) as conn:
+            with self._connect() as conn:
                 self._ensure_enable(conn)
-                output = conn.send_config_set(commands)
+                output = self._send_config(conn, commands)
             return CommandExecResult(
                 success=True,
                 commands=commands,
@@ -409,7 +500,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         up_count = 0
         total_count = 0
         poe_used = 0.0
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             cpu_out = str(conn.send_command("show processes cpu | include CPU utilization"))
             m_cpu = re.search(r"five minutes:\s*(\d+)%", cpu_out, re.IGNORECASE)
@@ -474,7 +565,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def get_routing_table(self) -> list[RouteEntry]:
         routes: list[RouteEntry] = []
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             data = conn.send_command("show ip route", use_textfsm=True)
             if isinstance(data, list):
@@ -505,7 +596,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def get_ospf_networks(self) -> list[OspfNetworkEntry]:
         entries: list[OspfNetworkEntry] = []
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             out = str(conn.send_command("show running-config | section router ospf"))
             pid = 1
@@ -553,9 +644,10 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         return self.execute_config_commands(cmds)
 
     def run_cli_show(self, command: str) -> CommandExecResult:
+        self._check_line(command)
         start = time.perf_counter()
         try:
-            with ConnectHandler(**self._conn_params()) as conn:
+            with self._connect() as conn:
                 self._ensure_enable(conn)
                 output = str(conn.send_command(command))
             return CommandExecResult(True, [command], output, int((time.perf_counter() - start) * 1000))
@@ -564,7 +656,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def get_capabilities(self) -> DeviceCapabilities:
         """Real multi-layer BGP capability probe for IOS, IOS-XE, and NX-OS."""
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
 
             if self.creds.device_type == "cisco_nxos":
@@ -601,7 +693,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def get_acls(self) -> list[AclRuleEntry]:
         entries: list[AclRuleEntry] = []
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             out = str(conn.send_command("show access-lists"))
             cur_name = ""
@@ -648,7 +740,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def get_prefix_lists(self) -> list[PrefixListEntry]:
         entries: list[PrefixListEntry] = []
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             out = str(conn.send_command("show running-config | include ^ip prefix-list"))
             for line in out.splitlines():
@@ -691,7 +783,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
 
     def get_route_maps(self) -> list[RouteMapEntry]:
         entries: list[RouteMapEntry] = []
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             out = str(conn.send_command("show running-config | section ^route-map"))
             cur: RouteMapEntry | None = None
@@ -758,7 +850,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         router_id = ""
         neighbors: list[BgpNeighborEntry] = []
         networks: list[str] = []
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             out = str(conn.send_command("show ip bgp summary"))
             m_as = re.search(r"router identifier\s+(\S+),\s+local AS number\s+(\d+)", out, re.IGNORECASE)
@@ -817,7 +909,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
     def get_neighbors(self) -> list[NeighborEntry]:
         neighbors: list[NeighborEntry] = []
         seen: set[tuple[str, str]] = set()
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             cdp_out = str(conn.send_command("show cdp neighbors detail"))
             blocks = re.split(r"-{10,}", cdp_out)
@@ -892,7 +984,7 @@ class NetmikoCiscoDriver(BaseCiscoDriver):
         psu_total = 0
         fan_summary = "OK"
 
-        with ConnectHandler(**self._conn_params()) as conn:
+        with self._connect() as conn:
             self._ensure_enable(conn)
             inv_out = str(conn.send_command("show inventory"))
             pattern = re.compile(
