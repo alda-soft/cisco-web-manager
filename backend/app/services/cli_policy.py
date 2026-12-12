@@ -299,7 +299,7 @@ def _filter_error(kw: str, arg: str) -> str | None:
     # NX-OS chains pipes (`| cut`, `| sscp`, `| vsh`, `| tee` ...), so any spaced pipe is refused.
     if re.search(r"\s\||\|\s|\|$|^\|", arg):
         return "Pipe filtresinde ikinci bir '|' (zincirleme pipe) kullanılamaz; regex alternatifi için boşluksuz 'a|b' yazın."
-    if re.search(r"\|(red|tee|app)", arg, re.IGNORECASE):
+    if re.search(r"\|(red|tee|app)[a-z]*\s", arg, re.IGNORECASE):
         return "Pipe filtresinde redirect/tee/append kullanılamaz."
     return None
 
@@ -407,10 +407,17 @@ def check_config_line(line: str, can_unmask: bool = False) -> str | None:
     return None
 
 
+_BANNER_TYPES = ("motd", "login", "exec", "incoming", "prompt-timeout", "slip-ppp", "config-save")
+
+
 def _banner_delimiter(line: str) -> str | None:
     """`banner <type> <delim>...` opening a multi-line body: returns the delimiter, else None."""
     parts = line.strip().split(None, 2)
     if len(parts) < 3 or not _is_prefix_of(parts[0].lower(), "banner", 3):
+        return None
+    # Only `banner <known type> <delim>`: with a typeless `banner # text #` the device takes the
+    # 2nd token as delimiter and closes on the same line, so later lines are commands.
+    if not any(_is_prefix_of(parts[1].lower(), t, 1) for t in _BANNER_TYPES):
         return None
     delim, rest = parts[2][0], parts[2][1:]
     return None if delim in rest else delim

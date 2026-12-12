@@ -683,3 +683,30 @@ def test_short_password_error_is_the_turkish_policy_message():
     with pytest.raises(ValidationError) as exc:
         UserCreate(username="yeni.kullanici", email="a@example.com", password="Kisa1!", role="read_only")
     assert "en az 10 karakter" in str(exc.value)
+
+
+def test_short_password_rejected_on_update_and_change_password():
+    from pydantic import ValidationError
+
+    from app.schemas.auth import ChangePasswordRequest
+    from app.schemas.user import UserUpdate
+
+    with pytest.raises(ValidationError):
+        UserUpdate(password="Kisa1!")
+    fields = ChangePasswordRequest.model_fields
+    other = {k: "Eski!Parola123" for k in fields if k != "new_password"}
+    with pytest.raises(ValidationError):
+        ChangePasswordRequest(new_password="Kisa1!", **other)
+
+
+def test_redis_outage_maps_to_503(client, monkeypatch):
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from app.api import auth as auth_mod
+
+    def boom(*a, **k):
+        raise RedisConnectionError("down")
+
+    monkeypatch.setattr(auth_mod, "throttle_check", boom)
+    r = client.post("/api/auth/login", json={"username": "admin", "password": "x" * 12})
+    assert r.status_code == 503 and "Redis" in r.json()["detail"]

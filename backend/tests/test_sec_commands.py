@@ -1201,11 +1201,17 @@ ROUND4_ACCEPT = [
     ["key chain OSPF", "key 1", "key-string abc123", "exit", "exit"],
     ["interface Gi1/0/5", "description x", "exit", "interface Gi1/0/6", "shutdown"],
     ["do show run | include (Gi|Te)"],
+    ["do show log | include (error|redundant)"],
+    ["banner login ^", "Authorized use only", "^"],
 ]
 ROUND4_REJECT = [
     ["banner motd ^", "reload"],  # unterminated banner
     ["banner motd ^Unauthorized^", "reload"],
     ["banner motd ^", "x", "^", "reload"],
+    ["banner # hello #", "do reload", "h"],  # typeless banner closes on line one
+    ["banner # hello #", "do show run | redirect tftp://x", "h"],
+    ["banner foo ^", "reload", "^"],
+    ["banner ^", "reload", "^"],
     ["source bootflash:x.tcl"],
     ["source script.tcl"],
     ["source"],
